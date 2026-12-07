@@ -23,6 +23,7 @@ from .constants import (
     DEFAULT_BACKEND_ID,
     DEFAULT_GENERATION_MODE,
     DEFAULT_HOLD_RATIO,
+    DEFAULT_MOUTH_STRENGTH,
     DEFAULT_LANGUAGE_CODE,
     DEFAULT_RELEASE_MS,
     GENERATION_MODE_ITEMS,
@@ -51,7 +52,14 @@ def _mark_timeline_stale(clip, _context):
         clip.status = "STALE"
 
 
+def _mark_recognition_stale(clip, context):
+    clip.recognition_dirty = True
+    _mark_timeline_stale(clip, context)
+
+
 def _sync_audio_preview(clip, context):
+    if clip.is_vse:
+        return
     scene = getattr(context, "scene", None)
     if scene is None:
         return
@@ -67,13 +75,14 @@ def _sync_audio_preview(clip, context):
 def _update_audio_path(clip, context):
     clip.transcoded_audio_path = ""
     clip.audio_transcode_error = ""
-    _mark_timeline_stale(clip, context)
+    _mark_recognition_stale(clip, context)
     _sync_audio_preview(clip, context)
 
 
 def _update_audio_window(clip, context):
-    _mark_timeline_stale(clip, context)
-    _sync_audio_preview(clip, context)
+    if not clip.is_vse:
+        _mark_recognition_stale(clip, context)
+        _sync_audio_preview(clip, context)
 
 
 def _update_start_frame(clip, context):
@@ -436,6 +445,9 @@ class MMDMouthClip(PropertyGroup):
         default="",
         update=_update_audio_path,
     )
+    is_vse: BoolProperty(default=False)
+    recognition_dirty: BoolProperty(default=False)
+    used_reference_text: StringProperty(default="")
     audio_hash: StringProperty(name="Audio Hash", default="")
     transcoded_audio_path: StringProperty(
         name="Converted Audio",
@@ -478,7 +490,7 @@ class MMDMouthClip(PropertyGroup):
         min=0.0,
         max=2.0,
         soft_max=1.5,
-        default=1.0,
+        default=DEFAULT_MOUTH_STRENGTH,
         precision=3,
     )
     attack_ms: FloatProperty(
@@ -521,12 +533,12 @@ class MMDMouthClip(PropertyGroup):
         name="Language",
         items=LANGUAGE_ITEMS,
         default=DEFAULT_LANGUAGE_CODE,
-        update=_mark_timeline_stale,
+        update=_mark_recognition_stale,
     )
     backend_id: StringProperty(
         name="Backend",
         default=DEFAULT_BACKEND_ID,
-        update=_mark_timeline_stale,
+        update=_mark_recognition_stale,
     )
     recognizer_model_id: StringProperty(
         name="Recognizer Model",
@@ -535,7 +547,7 @@ class MMDMouthClip(PropertyGroup):
     recognizer_model_filter: StringProperty(
         name="Model Filter",
         default="",
-        update=_mark_timeline_stale,
+        update=_mark_recognition_stale,
     )
     selected_candidate_id: StringProperty(
         name="Selected Candidate",
@@ -620,6 +632,14 @@ class MMDMouthSceneSettings(PropertyGroup):
         default=SCHEMA_VERSION,
     )
     active_model_index: IntProperty(name="Active Model", default=0)
+    audio_mode: EnumProperty(name="Audio Source", items=(
+        ("FILES", "File List", "Use the audio file of the selected mouth clip"),
+        ("VSE", "Sequencer", "Use audio from a Video Sequencer track"),
+    ), default="FILES")
+    vse_channel: IntProperty(name="Sequencer Track", min=1, max=128, default=1)
+    use_reference_text: BoolProperty(name="Use Matching Text", default=False)
+    reference_text: StringProperty(name="Reference Text (Optional)", default="")
+    worker_reference_support: BoolProperty(default=False, options={"SKIP_SAVE"})
     default_backend_id: StringProperty(
         name="Default Backend",
         default=DEFAULT_BACKEND_ID,
@@ -709,6 +729,10 @@ class MMDMouthSceneSettings(PropertyGroup):
         default=False,
     )
     is_busy: BoolProperty(name="Busy", default=False)
+    recognition_progress: FloatProperty(min=0.0, max=1.0, options={"SKIP_SAVE"})
+    recognition_completed: IntProperty(min=0, options={"SKIP_SAVE"})
+    recognition_total: IntProperty(min=0, options={"SKIP_SAVE"})
+    recognition_stage: StringProperty(options={"SKIP_SAVE"})
     last_error: StringProperty(name="Last Error", default="")
     model_profiles: CollectionProperty(type=MMDMouthModelProfile)
     recognizer_models: CollectionProperty(type=MMDMouthRecognizerModel)

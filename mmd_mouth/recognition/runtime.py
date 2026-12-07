@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import subprocess
@@ -78,6 +79,22 @@ class WorkerPollResult:
     payload: Dict[str, Any] | None = None
     error: str = ""
     returncode: int | None = None
+    progress: tuple[float, int, int, str] | None = None
+
+
+def _read_progress(path: Path) -> tuple[float, int, int, str] | None:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+        fraction = float(data["fraction"])
+        completed, total, stage = data["completed"], data["total"], data["stage"]
+        if (isfinite(fraction) and 0 <= fraction <= 1
+                and type(completed) is int and type(total) is int
+                and 0 <= completed <= total and stage in ("RECOGNIZING", "FINALIZING")):
+            return fraction, completed, total, stage
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
 
 
 def _as_path(value: str | os.PathLike[str]) -> Path:
@@ -365,6 +382,9 @@ class WorkerManager:
             output_path.unlink()
         payload = dict(job)
         payload.setdefault("protocol_version", WORKER_PROTOCOL_VERSION)
+        progress_path = output_path.with_suffix(".progress.json")
+        progress_path.unlink(missing_ok=True)
+        payload["progress_path"] = str(progress_path)
         _write_json_atomic(job_path, payload)
 
         environment = resolution.environment(self.addon_root)
@@ -420,7 +440,10 @@ class WorkerManager:
     def poll(task: WorkerTask) -> WorkerPollResult:
         returncode = task.process.poll()
         if returncode is None:
-            return WorkerPollResult(state="RUNNING")
+            return WorkerPollResult(
+                state="RUNNING",
+                progress=_read_progress(task.output_path.with_suffix(".progress.json")),
+            )
 
         payload: Dict[str, Any] | None = None
         if task.output_path.is_file():

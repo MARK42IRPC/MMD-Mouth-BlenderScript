@@ -35,8 +35,8 @@ class TimelineTests(unittest.TestCase):
             [make_phoneme("m", 0.0, 0.1), make_phoneme("a", 0.1, 0.4)]
         )
 
-        during_closure = evaluate_viseme_channels(events, 0.08)
-        after_release = evaluate_viseme_channels(events, 0.2)
+        during_closure = evaluate_viseme_channels(events, 0.08, release_ms=90)
+        after_release = evaluate_viseme_channels(events, 0.2, release_ms=90)
 
         self.assertGreater(during_closure["CLOSED"], 0.9)
         self.assertEqual(during_closure["A"], 0.0)

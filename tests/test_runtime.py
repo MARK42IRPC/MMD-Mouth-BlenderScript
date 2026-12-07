@@ -2,6 +2,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 from mmd_mouth.constants import WORKER_PROTOCOL_VERSION
@@ -33,6 +34,19 @@ class WorkerRuntimeTests(unittest.TestCase):
         self.assertEqual(resolution.kind, "PYTHON")
         self.assertEqual(resolution.command_prefix[0], str(current_python.resolve()))
         self.assertEqual(resolution.command_prefix[-1], "mmd_mouth.recognition.worker")
+
+    def test_poll_reads_progress_without_waiting_for_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.json"
+            sidecar = output.with_suffix(".progress.json")
+            task = SimpleNamespace(output_path=output, process=SimpleNamespace(poll=lambda: None))
+            self.assertIsNone(WorkerManager.poll(task).progress)
+            sidecar.write_text('{"fraction":0.4,"completed":1,"total":3,"stage":"RECOGNIZING"}')
+            result = WorkerManager.poll(task)
+            self.assertEqual(result.state, "RUNNING")
+            self.assertEqual(result.progress, (0.4, 1, 3, "RECOGNIZING"))
+            sidecar.write_text('{"fraction":NaN,"completed":9,"total":3}')
+            self.assertIsNone(WorkerManager.poll(task).progress)
 
     def test_protocol_version_is_stable(self):
         self.assertEqual(WORKER_PROTOCOL_VERSION, 2)

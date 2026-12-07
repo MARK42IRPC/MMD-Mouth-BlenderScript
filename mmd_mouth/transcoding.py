@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from hashlib import sha1
 from pathlib import Path
+from shutil import which
+import subprocess
+from tempfile import TemporaryDirectory
 import wave
 
 import bpy
@@ -18,11 +21,6 @@ def _absolute_path(value: str) -> Path:
 
 
 def _source_audio_path(clip) -> Path:
-    converted = str(getattr(clip, "transcoded_audio_path", "")).strip()
-    if converted:
-        converted_path = _absolute_path(converted)
-        if converted_path.is_file():
-            return converted_path
     raw = str(getattr(clip, "audio_path", "")).strip()
     return _absolute_path(raw) if raw else Path()
 
@@ -36,7 +34,8 @@ def _is_pcm16_wav(path: Path) -> bool:
                 wav_file.getcomptype() == "NONE"
                 and wav_file.getsampwidth() == 2
                 and wav_file.getnchannels() > 0
-                and wav_file.getframerate() > 0
+                and wav_file.getframerate() >= 16000
+                and wav_file.getnframes() > 0
             )
     except (OSError, EOFError, wave.Error):
         return False
@@ -83,7 +82,7 @@ def _export_pcm_wav(source_path: Path, output_path: Path) -> None:
             sound = sound.rechannel(aud.CHANNELS_MONO)
         sound.write(
             str(output_path),
-            max(1, int(round(rate))),
+            16000,
             aud.CHANNELS_MONO,
             aud.FORMAT_S16,
             aud.CONTAINER_WAV,
@@ -103,6 +102,34 @@ def _export_pcm_wav(source_path: Path, output_path: Path) -> None:
         ) from exc
 
 
+def _decode_wav(source_path: Path, output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="decode-", dir=output_path.parent) as temporary:
+        converted = Path(temporary) / "audio.wav"
+        try:
+            _export_pcm_wav(source_path, converted)
+        except AudioTranscodeError as native_error:
+            ffmpeg = which("ffmpeg")
+            if not ffmpeg:
+                raise AudioTranscodeError(
+                    f"{native_error}. Install FFmpeg on PATH for additional codecs."
+                ) from native_error
+            try:
+                result = subprocess.run(
+                    [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(source_path),
+                     "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                     str(converted)],
+                    capture_output=True, text=True, errors="replace", timeout=300,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise AudioTranscodeError(f"FFmpeg conversion failed: {exc}") from exc
+            if result.returncode or not _is_pcm16_wav(converted):
+                detail = result.stderr.strip() or "no readable audio stream"
+                raise AudioTranscodeError(f"FFmpeg could not decode {source_path.name}: {detail}")
+        converted.replace(output_path)
+
+
 def ensure_compatible_audio(scene, clip) -> Path:
     """Return a worker-compatible WAV, transcoding the selected source once."""
 
@@ -112,20 +139,16 @@ def ensure_compatible_audio(scene, clip) -> Path:
         raise AudioTranscodeError(
             f"audio file does not exist: {source_path or '<empty>'}"
         )
-    converted_value = str(getattr(clip, "transcoded_audio_path", "")).strip()
-    converted_path = _absolute_path(converted_value) if converted_value else Path()
-    using_converted = bool(converted_value) and source_path == converted_path
     if _is_pcm16_wav(source_path):
-        if not using_converted:
-            clip.transcoded_audio_path = ""
+        clip.transcoded_audio_path = ""
         clip.audio_transcode_error = ""
         return source_path
 
     output_path = _cache_path(scene, clip, source_path)
     if not _is_pcm16_wav(output_path):
         try:
-            _export_pcm_wav(source_path, output_path)
-        except AudioTranscodeError as exc:
+            _decode_wav(source_path, output_path)
+        except (AudioTranscodeError, OSError) as exc:
             clip.audio_transcode_error = str(exc)
             raise
     clip.transcoded_audio_path = str(output_path)
@@ -136,20 +159,17 @@ def ensure_compatible_audio(scene, clip) -> Path:
 def transcode_clip_audio(scene, clip) -> Path:
     """Convert a clip's selected source, or return it when already compatible."""
 
-    source_path = _source_audio_path(clip)
-    if source_path and _is_pcm16_wav(source_path):
-        converted_value = str(getattr(clip, "transcoded_audio_path", "")).strip()
-        converted_path = _absolute_path(converted_value) if converted_value else Path()
-        if not converted_value or source_path != converted_path:
-            clip.transcoded_audio_path = ""
-        clip.audio_transcode_error = ""
-        return source_path
     return ensure_compatible_audio(scene, clip)
 
 
 def effective_audio_path(clip) -> Path:
     """Return an existing converted path before falling back to the source."""
 
+    converted = getattr(clip, "transcoded_audio_path", "")
+    if converted:
+        path = _absolute_path(converted)
+        if path.is_file():
+            return path
     return _source_audio_path(clip)
 
 

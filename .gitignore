@@ -13,6 +13,7 @@ models/
 # Reproducible worker, Blender test, and packaging outputs.
 build-*/
 dist-addon/
+dist/
 mmd_mouth/runtime/mmd_mouth_worker/
 *.log
 

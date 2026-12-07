@@ -11,9 +11,10 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import json
+import math
 import struct
 from threading import RLock
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 import wave
 
 from ..core.schema import RecognitionCandidate, WordSegment
@@ -25,6 +26,53 @@ class VoskBackendError(RuntimeError):
 
 
 _VOSK_CWD_LOCK = RLock()
+_RECOGNITION_CHUNK_SECONDS = 30
+_CHUNK_CONTEXT_SECONDS = 1
+ChunkProgress = Callable[[int, float], None]
+
+
+@contextmanager
+def _open_wav_region(audio_path: str, start_sec: float, end_sec: Optional[float]):
+    if not math.isfinite(start_sec) or start_sec < 0.0:
+        raise ValueError("start_sec must be finite and non-negative")
+    if end_sec is not None and not math.isfinite(end_sec):
+        raise ValueError("end_sec must be finite")
+    audio_file = Path(audio_path).expanduser()
+    if not audio_file.is_file():
+        raise VoskBackendError(f"audio file does not exist: {audio_file}")
+    try:
+        with wave.open(str(audio_file), "rb") as wav_file:
+            if wav_file.getcomptype() != "NONE":
+                raise VoskBackendError("audio must be an uncompressed PCM WAV")
+            if wav_file.getsampwidth() != 2:
+                raise VoskBackendError(
+                    "audio must use 16-bit PCM samples for the first worker"
+                )
+            sample_rate = wav_file.getframerate()
+            if wav_file.getnchannels() < 1 or sample_rate <= 0:
+                raise VoskBackendError("audio has invalid channel or rate data")
+            total_frames = wav_file.getnframes()
+            start_frame = round(min(start_sec, total_frames / sample_rate) * sample_rate)
+            end_frame = total_frames
+            if end_sec is not None:
+                end_frame = round(
+                    min(max(start_sec, end_sec), total_frames / sample_rate) * sample_rate
+                )
+            if end_frame <= start_frame:
+                raise VoskBackendError("audio segment is empty")
+            yield wav_file, start_frame, end_frame
+    except (wave.Error, EOFError, OSError) as exc:
+        raise VoskBackendError(f"cannot read WAV file: {audio_file}") from exc
+
+
+def _chunk_starts(wav_file, start_frame: int, end_frame: int) -> range:
+    return range(start_frame, end_frame, _RECOGNITION_CHUNK_SECONDS * wav_file.getframerate())
+
+
+def count_wav_chunks(audio_path: str, start_sec: float, end_sec: Optional[float]) -> int:
+    """Count recognition chunks over the selected, frame-aligned region."""
+    with _open_wav_region(audio_path, start_sec, end_sec) as region:
+        return len(_chunk_starts(*region))
 
 
 @contextmanager
@@ -213,96 +261,85 @@ class VoskRecognizer:
         segment_id: str = "segment-0001",
         start_sec: float = 0.0,
         end_sec: Optional[float] = None,
+        on_chunk_progress: ChunkProgress | None = None,
     ) -> RecognitionCandidate:
-        """Recognize one PCM WAV region with one language model.
-
-        The first worker contract accepts PCM WAV with 16-bit samples. Stereo
-        input is downmixed to mono. MP3 and other containers belong in the
-        preprocessing layer and are deliberately not hidden here.
-        """
-
-        if start_sec < 0.0:
-            raise ValueError("start_sec must be non-negative")
-        audio_file = Path(audio_path).expanduser()
-        if not audio_file.is_file():
-            raise VoskBackendError(f"audio file does not exist: {audio_file}")
-
-        model = self._load_model(spec)
-        vosk = self._load_vosk()
+        """Decode 16-bit PCM in independent windows and return one region candidate."""
         words = []
-
-        try:
-            with wave.open(str(audio_file), "rb") as wav_file:
-                channels = wav_file.getnchannels()
-                sample_width = wav_file.getsampwidth()
-                sample_rate = wav_file.getframerate()
-                total_frames = wav_file.getnframes()
-                if wav_file.getcomptype() != "NONE":
-                    raise VoskBackendError("audio must be an uncompressed PCM WAV")
-                if sample_width != 2:
-                    raise VoskBackendError(
-                        "audio must use 16-bit PCM samples for the first worker"
+        with _open_wav_region(audio_path, start_sec, end_sec) as region:
+            wav_file, start_frame, end_frame = region
+            model = self._load_model(spec)
+            vosk = self._load_vosk()
+            sample_rate = wav_file.getframerate()
+            context_frames = _CHUNK_CONTEXT_SECONDS * sample_rate
+            starts = _chunk_starts(*region)
+            for index, chunk_start in enumerate(starts):
+                chunk_end = min(chunk_start + starts.step, end_frame)
+                decode_start = max(start_frame, chunk_start - context_frames)
+                decode_end = min(end_frame, chunk_end + context_frames)
+                wav_file.setpos(decode_start)
+                try:
+                    chunk_words = self._decode_chunk(
+                        wav_file, vosk, model, spec, decode_start, decode_end - decode_start,
+                        index, on_chunk_progress,
                     )
-                if channels < 1 or sample_rate <= 0:
-                    raise VoskBackendError("audio has invalid channel or rate data")
+                except (VoskBackendError, OSError, EOFError, wave.Error):
+                    raise
+                except Exception as exc:  # Vosk raises plain Exception on native failures.
+                    raise VoskBackendError(f"Vosk chunk {index + 1} failed: {exc}") from exc
 
-                actual_start_frame = min(
-                    total_frames,
-                    max(0, int(round(start_sec * sample_rate))),
-                )
-                if end_sec is None:
-                    actual_end_frame = total_frames
-                else:
-                    actual_end_frame = min(
-                        total_frames,
-                        max(
-                            actual_start_frame,
-                            int(round(end_sec * sample_rate)),
-                        ),
-                    )
-                frame_count = actual_end_frame - actual_start_frame
-                if frame_count <= 0:
-                    raise VoskBackendError("audio segment is empty")
-
-                actual_start_sec = actual_start_frame / sample_rate
-                actual_end_sec = actual_end_frame / sample_rate
-                recognizer = vosk.KaldiRecognizer(model, sample_rate)
-                if hasattr(recognizer, "SetWords"):
-                    recognizer.SetWords(True)
-                wav_file.setpos(actual_start_frame)
-                remaining = frame_count
-                while remaining > 0:
-                    read_frames = min(self.chunk_frames, remaining)
-                    raw = wav_file.readframes(read_frames)
-                    if channels > 1:
-                        raw = _downmix_s16(raw, channels)
-                    if recognizer.AcceptWaveform(raw):
-                        words.extend(
-                            _read_vosk_result(
-                                recognizer.Result(),
-                                base_start_sec=actual_start_sec,
-                                language_code=spec.language_code,
-                                model_id=spec.model_id,
-                            )
-                        )
-                    remaining -= read_frames
-                words.extend(
-                    _read_vosk_result(
-                        recognizer.FinalResult(),
-                        base_start_sec=actual_start_sec,
-                        language_code=spec.language_code,
-                        model_id=spec.model_id,
-                    )
-                )
-        except wave.Error as exc:
-            raise VoskBackendError(f"invalid WAV file: {audio_file}") from exc
+                # Decode overlap for context; only the core owning a word's midpoint emits it.
+                for word in chunk_words:
+                    midpoint = (word.start_sec + word.end_sec) / 2.0
+                    if (chunk_start == start_frame or midpoint >= chunk_start / sample_rate) and (
+                        chunk_end == end_frame or midpoint < chunk_end / sample_rate
+                    ):
+                        words.append(word)
+                if on_chunk_progress is not None:
+                    on_chunk_progress(index + 1, 0.0)
 
         return RecognitionCandidate(
             candidate_id=f"{segment_id}:{spec.model_id}",
             segment_id=segment_id,
             language_code=spec.language_code,
             model_id=spec.model_id,
-            start_sec=actual_start_sec,
-            end_sec=actual_end_sec,
+            start_sec=start_frame / sample_rate,
+            end_sec=end_frame / sample_rate,
             words=words,
         )
+
+    def _decode_chunk(
+        self, wav_file, vosk, model, spec, decode_start, frame_count,
+        index, on_chunk_progress,
+    ) -> list[WordSegment]:
+        sample_rate = wav_file.getframerate()
+        words = []
+        channels = wav_file.getnchannels()
+        recognizer = vosk.KaldiRecognizer(model, sample_rate)
+        if hasattr(recognizer, "SetWords"):
+            recognizer.SetWords(True)
+
+        def append_words(payload):
+            words.extend(
+                _read_vosk_result(
+                    payload,
+                    base_start_sec=decode_start / sample_rate,
+                    language_code=spec.language_code,
+                    model_id=spec.model_id,
+                )
+            )
+
+        remaining = frame_count
+        while remaining > 0:
+            read_frames = min(self.chunk_frames, remaining)
+            raw = wav_file.readframes(read_frames)
+            if len(raw) != read_frames * channels * 2:
+                raise VoskBackendError("WAV audio ended before the selected region")
+            if channels > 1:
+                raw = _downmix_s16(raw, channels)
+            if recognizer.AcceptWaveform(raw):
+                append_words(recognizer.Result())
+            remaining -= read_frames
+            if remaining and on_chunk_progress is not None:
+                on_chunk_progress(index, (frame_count - remaining) / frame_count)
+        append_words(recognizer.FinalResult())
+        return words

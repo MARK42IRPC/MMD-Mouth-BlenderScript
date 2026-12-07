@@ -1,6 +1,10 @@
+from contextlib import redirect_stdout
+import io
+import json
 import unittest
 from unittest.mock import patch
 
+from mmd_mouth.constants import WORKER_PROTOCOL_VERSION
 from mmd_mouth.core.schema import RecognitionCandidate, WordSegment
 from mmd_mouth.recognition.pipeline import run_vosk_pipeline
 from mmd_mouth.recognition.scoring import (
@@ -9,6 +13,7 @@ from mmd_mouth.recognition.scoring import (
     select_candidates,
 )
 from mmd_mouth.recognition.vosk_backend import VoskModelSpec
+from mmd_mouth.recognition.worker import main, run_job
 
 
 def make_candidate(model_id, confidence, text="hello", segment_id="segment-1"):
@@ -56,6 +61,42 @@ class RecognitionTests(unittest.TestCase):
         self.assertTrue(winner.selected)
         self.assertFalse(loser.selected)
         self.assertGreater(winner.selection_score, loser.selection_score)
+
+    def test_reference_normalizes_unicode_before_ranking(self):
+        lower_confidence = make_candidate("accented", 0.3, "Stra\u00dfe caf\u00e9")
+        higher_confidence = make_candidate("unaccented", 0.9, "strasse cafe")
+
+        selected = select_candidates(
+            [higher_confidence, lower_confidence],
+            reference_text="\uff33\uff34\uff32\uff21\uff33\uff33\uff25, cafe\u0301!",
+        )
+
+        self.assertEqual(selected, [lower_confidence])
+        self.assertFalse(higher_confidence.selected)
+        self.assertGreater(
+            higher_confidence.selection_score, lower_confidence.selection_score
+        )
+
+    def test_reference_similarity_tie_uses_original_confidence_ranking(self):
+        lower_confidence = make_candidate("low", 0.3, "hello world")
+        higher_confidence = make_candidate("high", 0.9, "HELLO-WORLD")
+
+        selected = select_candidates(
+            [lower_confidence, higher_confidence], reference_text="hello, world!"
+        )
+
+        self.assertEqual(selected, [higher_confidence])
+
+    def test_empty_normalized_reference_keeps_original_ranking(self):
+        lower_confidence = make_candidate("low", 0.3, "hello")
+        higher_confidence = make_candidate("high", 0.9, "goodbye")
+
+        for reference in ("", "\u3000...!\n"):
+            with self.subTest(reference=reference):
+                selected = select_candidates(
+                    [lower_confidence, higher_confidence], reference_text=reference
+                )
+                self.assertEqual(selected, [higher_confidence])
 
     def test_score_uses_model_calibration(self):
         candidate = make_candidate("model", 0.5)
@@ -136,6 +177,57 @@ class RecognitionTests(unittest.TestCase):
         self.assertEqual(result.document.selected_candidate_id, "segment-0001:cn")
         self.assertEqual(result.document.language_segments[0].model_id, "cn")
         self.assertEqual(len(result.document.candidates), 2)
+
+
+class WorkerReferenceTests(unittest.TestCase):
+    def test_job_reference_reaches_selection_and_keeps_recognized_timings(self):
+        class FakeRecognizer:
+            def recognize_wav(self, audio_path, spec, **kwargs):
+                candidate = make_candidate(
+                    spec.model_id,
+                    0.9 if spec.model_id == "confidence" else 0.3,
+                    text="other" if spec.model_id == "confidence" else "hello",
+                    segment_id=kwargs["segment_id"],
+                )
+                if spec.model_id == "reference":
+                    candidate.words[0].end_sec = 0.35
+                    candidate.words.append(WordSegment("worlds", 0.5, 0.8, 0.3, 0.3))
+                return candidate
+
+        job = {
+            "audio_path": "D:/audio/sample.wav",
+            "models": [
+                VoskModelSpec(model_id, "en-US", "D:/models/en").to_dict()
+                for model_id in ("confidence", "reference")
+            ],
+        }
+        with (
+            patch("mmd_mouth.recognition.pipeline.VoskRecognizer", FakeRecognizer),
+            patch("mmd_mouth.recognition.pipeline.phonemize_words", return_value=[]),
+        ):
+            missing_result = run_job(job)
+            empty_result = run_job({**job, "reference_text": ""})
+            reference_result = run_job({**job, "reference_text": "Hello, world!"})
+            with self.assertRaisesRegex(ValueError, "job.reference_text must be a string"):
+                run_job({**job, "reference_text": None})
+
+        self.assertEqual(empty_result, missing_result)
+        self.assertEqual(missing_result["document"]["model_id"], "confidence")
+        document = reference_result["document"]
+        self.assertEqual(document["model_id"], "reference")
+        self.assertEqual(
+            [(word["text"], word["start_sec"], word["end_sec"]) for word in document["words"]],
+            [("hello", 0.1, 0.35), ("worlds", 0.5, 0.8)],
+        )
+
+    def test_health_advertises_reference_capability(self):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(main(["--health"]), 0)
+
+        health = json.loads(stdout.getvalue())
+        self.assertEqual(health["protocol_version"], WORKER_PROTOCOL_VERSION)
+        self.assertIs(health["capabilities"]["reference_text"], True)
 
 
 if __name__ == "__main__":

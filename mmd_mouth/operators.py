@@ -1,29 +1,36 @@
 """Blender operators for the first usable MMD Mouth workflow."""
 
-from __future__ import annotations
-
 from uuid import uuid4
 
 import bpy
+from bpy.props import StringProperty
 from bpy.types import Operator
 
 from .animation import (
     AnimationError,
     bake_profile_keyframes,
+    best_mouth_mesh,
     generate_clip,
+    missing_mouth_channels,
+    mouth_key_names,
+    mouth_meshes,
     remove_generated_assets,
     remove_profile_keyframe_bake,
     scan_mmd_bindings,
+    set_mouth_bindings,
 )
 from .audio import remove_clip_audio
 from .blender_runtime import (
     cancel_active,
     check_worker,
     is_recognition_active,
+    prepare_track_audio,
     reconcile_runtime_state,
+    reference_text,
     start_recognition,
 )
-from .constants import DEFAULT_BACKEND_ID, DEFAULT_LANGUAGE_CODE
+from .constants import DEFAULT_LANGUAGE_CODE
+from .core.timeline import VOWEL_CHANNELS
 from .properties import sort_clip_events
 from .recognition.runtime import WorkerRuntimeError
 from .transcoding import AudioTranscodeError, transcode_clip_audio
@@ -39,11 +46,35 @@ def _active_profile(settings):
     return settings.model_profiles[index]
 
 
-def _active_clip(profile):
-    if profile is None or not profile.clips:
+def _active_clip(profile, settings=None):
+    if profile is None:
         return None
-    index = min(max(0, profile.active_clip_index), len(profile.clips) - 1)
-    return profile.clips[index]
+    if settings is not None and settings.audio_mode == "VSE":
+        return next((clip for clip in profile.clips if clip.is_vse), None)
+    if 0 <= profile.active_clip_index < len(profile.clips):
+        clip = profile.clips[profile.active_clip_index]
+        if not clip.is_vse:
+            return clip
+    return next((clip for clip in profile.clips if not clip.is_vse), None)
+
+
+def _context_clip(context):
+    settings = context.scene.mmd_mouth
+    return _active_clip(_active_profile(settings), settings)
+
+
+def _initialize_clip(scene, clip):
+    settings = scene.mmd_mouth
+    clip.clip_id = uuid4().hex
+    clip.language_code = settings.default_language_code or DEFAULT_LANGUAGE_CODE
+    clip.generation_mode = settings.default_generation_mode
+    clip.attack_ms = settings.default_attack_ms
+    clip.release_ms = settings.default_release_ms
+    clip.hold_ratio = settings.default_hold_ratio
+    clip.start_frame = scene.frame_start
+    clip.render_fps = scene.render.fps
+    clip.render_fps_base = scene.render.fps_base
+    clip.recognition_dirty = False
 
 
 def _suggest_model_root(context):
@@ -57,8 +88,21 @@ def _suggest_model_root(context):
         current = current.parent
     return next(
         (obj for obj in lineage if getattr(obj, "mmd_type", "") == "ROOT"),
-        lineage[-1],
+        active if active.type == "MESH" else lineage[-1],
     )
+
+
+def _report_missing(operator, profile):
+    missing = missing_mouth_channels(profile)
+    if missing:
+        message = bpy.app.translations.pgettext_iface("Unmapped vowels: {}")
+        operator.report({"WARNING"}, message.format(" / ".join(missing)))
+
+
+def _scan_bindings(operator, profile):
+    count = scan_mmd_bindings(profile)
+    _report_missing(operator, profile)
+    return count
 
 
 class MMDMOUTH_OT_add_model(Operator):
@@ -128,17 +172,8 @@ class MMDMOUTH_OT_add_clip(Operator):
         settings = context.scene.mmd_mouth
         profile = _active_profile(settings)
         clip = profile.clips.add()
-        clip.clip_id = uuid4().hex
-        clip.display_name = f"Clip {len(profile.clips)}"
-        clip.backend_id = DEFAULT_BACKEND_ID
-        clip.language_code = settings.default_language_code or DEFAULT_LANGUAGE_CODE
-        clip.generation_mode = settings.default_generation_mode
-        clip.attack_ms = settings.default_attack_ms
-        clip.release_ms = settings.default_release_ms
-        clip.hold_ratio = settings.default_hold_ratio
-        clip.start_frame = context.scene.frame_start
-        clip.render_fps = context.scene.render.fps
-        clip.render_fps_base = context.scene.render.fps_base
+        clip.display_name = f"Clip {sum(not item.is_vse for item in profile.clips)}"
+        _initialize_clip(context.scene, clip)
         profile.active_clip_index = len(profile.clips) - 1
         return {"FINISHED"}
 
@@ -182,7 +217,7 @@ class MMDMOUTH_OT_transcode_audio(Operator):
 
     @classmethod
     def poll(cls, context):
-        clip = _active_clip(_active_profile(context.scene.mmd_mouth))
+        clip = _context_clip(context)
         return (
             not is_recognition_active()
             and clip is not None
@@ -190,7 +225,7 @@ class MMDMOUTH_OT_transcode_audio(Operator):
         )
 
     def execute(self, context):
-        clip = _active_clip(_active_profile(context.scene.mmd_mouth))
+        clip = _context_clip(context)
         try:
             output_path = transcode_clip_audio(context.scene, clip)
         except AudioTranscodeError as exc:
@@ -217,11 +252,11 @@ class MMDMOUTH_OT_add_event(Operator):
     def poll(cls, context):
         return (
             not is_recognition_active()
-            and _active_clip(_active_profile(context.scene.mmd_mouth)) is not None
+            and _context_clip(context) is not None
         )
 
     def execute(self, context):
-        clip = _active_clip(_active_profile(context.scene.mmd_mouth))
+        clip = _context_clip(context)
         start_sec = float(clip.events[-1].end_sec) if clip.events else 0.0
         event = clip.events.add()
         event.viseme_id = "A"
@@ -255,11 +290,11 @@ class MMDMOUTH_OT_remove_event(Operator):
 
     @classmethod
     def poll(cls, context):
-        clip = _active_clip(_active_profile(context.scene.mmd_mouth))
+        clip = _context_clip(context)
         return not is_recognition_active() and clip is not None and bool(clip.events)
 
     def execute(self, context):
-        clip = _active_clip(_active_profile(context.scene.mmd_mouth))
+        clip = _context_clip(context)
         index = min(max(0, clip.active_event_index), len(clip.events) - 1)
         clip.events.remove(index)
         clip.active_event_index = min(index, max(0, len(clip.events) - 1))
@@ -278,11 +313,11 @@ class MMDMOUTH_OT_sort_events(Operator):
 
     @classmethod
     def poll(cls, context):
-        clip = _active_clip(_active_profile(context.scene.mmd_mouth))
+        clip = _context_clip(context)
         return not is_recognition_active() and clip is not None and bool(clip.events)
 
     def execute(self, context):
-        clip = _active_clip(_active_profile(context.scene.mmd_mouth))
+        clip = _context_clip(context)
         sort_clip_events(clip)
         clip.event_count = len(clip.events)
         return {"FINISHED"}
@@ -369,7 +404,8 @@ class MMDMOUTH_OT_recognize(Operator):
 class MMDMOUTH_OT_scan_bindings(Operator):
     bl_idname = "mmd_mouth.scan_bindings"
     bl_label = "Scan Mouth Morphs"
-    bl_description = "Find the five MMD A, I, U, E, and O shape keys"
+    bl_description = "Automatically match vowel shape keys on the selected object or hierarchy"
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
@@ -384,11 +420,95 @@ class MMDMOUTH_OT_scan_bindings(Operator):
     def execute(self, context):
         profile = _active_profile(context.scene.mmd_mouth)
         try:
-            count = scan_mmd_bindings(profile)
+            count = _scan_bindings(self, profile)
         except AnimationError as exc:
-            self.report({"ERROR"}, str(exc))
+            self.report({"WARNING"}, bpy.app.translations.pgettext_iface(str(exc)))
+            return {"FINISHED"}
+        if not missing_mouth_channels(profile):
+            self.report({"INFO"}, f"Found {count} mouth morph bindings")
+        return {"FINISHED"}
+
+
+def _mapping_meshes(context):
+    profile = _active_profile(context.scene.mmd_mouth)
+    return mouth_meshes(profile.root_object if profile else None)
+
+
+def _search_mapping_meshes(_self, context, _query):
+    return [obj.name for obj in _mapping_meshes(context)]
+
+
+def _mapping_mesh(self, context):
+    return next((obj for obj in _mapping_meshes(context) if obj.name == self.mesh), None)
+
+
+def _mapping_key_search(self, context, _query):
+    return mouth_key_names(_mapping_mesh(self, context))
+
+
+class MMDMOUTH_OT_map_vowels(Operator):
+    bl_idname = "mmd_mouth.map_vowels"
+    bl_label = "Map Vowels"
+    bl_description = "Choose a target mesh and assign its shape keys to A, E, I, O, and U"
+    bl_options = {"UNDO"}
+
+    mesh: StringProperty(name="Target Mesh", search=_search_mapping_meshes, options={"SKIP_SAVE"})
+    a: StringProperty(name="A", search=_mapping_key_search, options={"SKIP_SAVE"})
+    e: StringProperty(name="E", search=_mapping_key_search, options={"SKIP_SAVE"})
+    i: StringProperty(name="I", search=_mapping_key_search, options={"SKIP_SAVE"})
+    o: StringProperty(name="O", search=_mapping_key_search, options={"SKIP_SAVE"})
+    u: StringProperty(name="U", search=_mapping_key_search, options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return MMDMOUTH_OT_scan_bindings.poll(context)
+
+    def invoke(self, context, _event):
+        profile = _active_profile(context.scene.mmd_mouth)
+        meshes = tuple(mouth_meshes(profile.root_object))
+        target = next(
+            (b.target_object for b in profile.bindings if b.target_object in meshes),
+            None,
+        )
+        if target is None:
+            target, matches = best_mouth_mesh(profile.root_object)
+        else:
+            matches = {b.viseme_id: b.target_key_name for b in profile.bindings
+                       if b.enabled and b.target_object == target}
+        if target is None:
+            self.report({"WARNING"}, bpy.app.translations.pgettext_iface(
+                "No mesh with relative shape keys was found."
+            ))
             return {"CANCELLED"}
-        self.report({"INFO"}, f"Found {count} mouth morph bindings")
+        self.mesh = target.name
+        for channel in VOWEL_CHANNELS:
+            setattr(self, channel.lower(), matches.get(channel, ""))
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "mesh")
+        fields = layout.column(align=True)
+        fields.enabled = _mapping_mesh(self, context) is not None
+        for channel in sorted(VOWEL_CHANNELS):
+            fields.prop(self, channel.lower())
+
+    def execute(self, context):
+        profile = _active_profile(context.scene.mmd_mouth)
+        target = _mapping_mesh(self, context)
+        matches = {channel: getattr(self, channel.lower()) for channel in VOWEL_CHANNELS
+                   if getattr(self, channel.lower())}
+        if target is None or not matches:
+            message = "Choose a target mesh and at least one shape key."
+            self.report({"ERROR"}, bpy.app.translations.pgettext_iface(message))
+            return {"CANCELLED"}
+        try:
+            set_mouth_bindings(profile, target, matches)
+        except AnimationError as exc:
+            self.report({"ERROR"}, bpy.app.translations.pgettext_iface(str(exc)))
+            return {"CANCELLED"}
+        _report_missing(self, profile)
         return {"FINISHED"}
 
 
@@ -396,24 +516,38 @@ def _execute_generate(operator, context, *, reuse_timeline=False):
     scene = context.scene
     settings = scene.mmd_mouth
     profile = _active_profile(settings)
-    clip = _active_clip(profile)
+    clip = _active_clip(profile, settings)
     try:
         if not profile.bindings or profile.binding_status == "UNSCANNED":
-            scan_mmd_bindings(profile)
-        if clip.events and (reuse_timeline or clip.status != "STALE"):
+            _scan_bindings(operator, profile)
+        track = prepare_track_audio(scene) if settings.audio_mode == "VSE" else None
+        if clip is None:
+            clip = profile.clips.add()
+            clip.is_vse = True
+            clip.display_name = "Sequencer Audio"
+            _initialize_clip(scene, clip)
+        inputs_changed = (
+            clip.recognition_dirty
+            or clip.used_reference_text != reference_text(settings)
+            or (track is not None and clip.audio_hash != track.digest)
+        )
+        if clip.events and (not (track or clip.audio_path) or not inputs_changed
+                            or (reuse_timeline and track is None)):
+            if track is not None:
+                clip.start_frame = track.start_frame
+                clip.duration_sec = track.duration_sec
             generated = generate_clip(scene, profile, clip)
             operator.report({"INFO"}, f"Generated {generated} animation owner(s)")
             return {"FINISHED"}
         task_id = start_recognition(
-            scene,
-            profile,
-            clip,
-            generate_after_recognition=True,
+            scene, profile, clip, generate_after_recognition=True, track=track,
         )
-    except (AnimationError, ValueError, WorkerRuntimeError) as exc:
-        clip.status = "ERROR"
-        clip.last_error = str(exc)
-        operator.report({"ERROR"}, str(exc))
+    except (AnimationError, OSError, RuntimeError, ValueError) as exc:
+        if clip is not None:
+            clip.status = "ERROR"
+            clip.last_error = str(exc)
+        message = bpy.app.translations.pgettext_iface(str(exc))
+        operator.report({"ERROR"}, message)
         return {"CANCELLED"}
     operator.report({"INFO"}, f"Mouth generation started: {task_id[:8]}")
     return {"FINISHED"}
@@ -421,16 +555,16 @@ def _execute_generate(operator, context, *, reuse_timeline=False):
 
 def _can_generate(context):
     settings = context.scene.mmd_mouth
-    return (
-        not is_recognition_active()
-        and _active_clip(_active_profile(settings)) is not None
+    profile = _active_profile(settings)
+    return not is_recognition_active() and profile is not None and (
+        settings.audio_mode == "VSE" or _active_clip(profile) is not None
     )
 
 
 class MMDMOUTH_OT_generate(Operator):
     bl_idname = "mmd_mouth.generate"
-    bl_label = "Generate Mouth"
-    bl_description = "Recognize audio when needed, then generate MMD mouth animation"
+    bl_label = "Generate / Regenerate Mouth"
+    bl_description = "Recognize audio when needed, then generate or update mouth animation"
 
     @classmethod
     def poll(cls, context):
@@ -479,7 +613,7 @@ class MMDMOUTH_OT_bake_all_keyframes(Operator):
         profile = _active_profile(settings)
         try:
             if not profile.bindings or profile.binding_status == "UNSCANNED":
-                scan_mmd_bindings(profile)
+                _scan_bindings(self, profile)
             clip_count, action_count = bake_profile_keyframes(
                 context.scene,
                 profile,
@@ -504,7 +638,7 @@ class MMDMOUTH_OT_clear_generated(Operator):
     def poll(cls, context):
         settings = context.scene.mmd_mouth
         profile = _active_profile(settings)
-        clip = _active_clip(profile)
+        clip = _active_clip(profile, settings)
         return (
             not is_recognition_active()
             and clip is not None
@@ -513,7 +647,7 @@ class MMDMOUTH_OT_clear_generated(Operator):
 
     def execute(self, context):
         profile = _active_profile(context.scene.mmd_mouth)
-        clip = _active_clip(profile)
+        clip = _context_clip(context)
         had_profile_keyframes = bool(profile.keyframe_assets)
         remove_profile_keyframe_bake(profile)
         remove_generated_assets(clip)
@@ -558,6 +692,7 @@ CLASSES = (
     MMDMOUTH_OT_check_worker,
     MMDMOUTH_OT_recognize,
     MMDMOUTH_OT_scan_bindings,
+    MMDMOUTH_OT_map_vowels,
     MMDMOUTH_OT_generate,
     MMDMOUTH_OT_regenerate,
     MMDMOUTH_OT_bake_all_keyframes,

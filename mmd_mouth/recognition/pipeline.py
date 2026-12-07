@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from ..constants import DEFAULT_ATTACK_MS, DEFAULT_RELEASE_MS
 from ..core.schema import LanguageSegment, RecognitionCandidate, RecognitionDocument
 from ..core.timeline import build_viseme_events
 from ..language.g2p import G2PError, phonemize_words
 from .scoring import CandidateScoreConfig, select_candidates
-from .vosk_backend import VoskBackendError, VoskModelSpec, VoskRecognizer
+from .vosk_backend import (
+    VoskBackendError,
+    VoskModelSpec,
+    VoskRecognizer,
+    count_wav_chunks,
+)
+
+
+ProgressCallback = Callable[[float, int, int, str], None]
 
 
 class VoskPipelineError(RuntimeError):
@@ -38,15 +46,18 @@ def run_vosk_pipeline(
     start_sec: float = 0.0,
     end_sec: Optional[float] = None,
     preferred_language_code: str = "",
+    reference_text: str = "",
     attack_ms: float = DEFAULT_ATTACK_MS,
     release_ms: float = DEFAULT_RELEASE_MS,
     score_config: CandidateScoreConfig | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> RecognitionBatchResult:
     """Run configured models on one shared audio segment and select winners.
 
     The preferred language is a user-supplied prior.  It is intentionally
     separate from Vosk's per-word confidence because those values are not
     calibrated across independent language models.
+    A reference transcript affects winner selection only, not timed words.
     """
 
     score_config = score_config or CandidateScoreConfig()
@@ -56,9 +67,29 @@ def run_vosk_pipeline(
     calibration_map = {}
     priority_map = {}
 
-    for spec in model_specs:
-        if not spec.enabled:
-            continue
+    enabled_specs = [spec for spec in model_specs if spec.enabled]
+    chunks_per_model = 0
+    if on_progress is not None and enabled_specs:
+        try:
+            chunks_per_model = count_wav_chunks(audio_path, start_sec, end_sec)
+        except (VoskBackendError, ValueError) as exc:
+            raise VoskPipelineError(f"no Vosk candidate completed successfully: {exc}") from exc
+    total = chunks_per_model * len(enabled_specs)
+
+    def report_progress(completed: int, chunk_fraction: float = 0.0) -> None:
+        if on_progress is not None and total:
+            on_progress((completed + chunk_fraction) / total, completed, total, "RECOGNIZING")
+
+    report_progress(0)
+    for model_index, spec in enumerate(enabled_specs):
+        model_offset = model_index * chunks_per_model
+
+        def report_chunk(completed: int, chunk_fraction: float) -> None:
+            report_progress(model_offset + completed, chunk_fraction)
+
+        progress_kwargs = (
+            {"on_chunk_progress": report_chunk} if on_progress is not None else {}
+        )
         calibration_map[spec.model_id] = (
             spec.calibration_bias,
             spec.calibration_temperature,
@@ -72,9 +103,12 @@ def run_vosk_pipeline(
                     segment_id=segment_id,
                     start_sec=start_sec,
                     end_sec=end_sec,
+                    **progress_kwargs,
                 )
             )
         except (VoskBackendError, ValueError) as exc:
+            # Incomplete models cannot compete against full-region candidates.
+            report_progress(model_offset + chunks_per_model)
             errors.append(
                 {
                     "model_id": spec.model_id,
@@ -82,6 +116,9 @@ def run_vosk_pipeline(
                     "error": str(exc),
                 }
             )
+
+    if on_progress is not None and total:
+        on_progress(1.0, total, total, "FINALIZING")
 
     if not candidates:
         detail = "; ".join(error["error"] for error in errors)
@@ -95,6 +132,7 @@ def run_vosk_pipeline(
         calibrations=calibration_map,
         priorities=priority_map,
         preferred_language_code=preferred_language_code,
+        reference_text=reference_text,
         config=score_config,
     )
     words = _merge_words(winners)

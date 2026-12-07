@@ -45,66 +45,99 @@ def _objects_below(root: Any) -> Iterable[Any]:
         stack.extend(reversed(list(current.children)))
 
 
+def mouth_key_names(obj: Any) -> tuple[str, ...]:
+    if obj is None or obj.type != "MESH":
+        return ()
+    keys = obj.data.shape_keys
+    if keys is None or not keys.use_relative:
+        return ()
+    return tuple(key.name for key in keys.key_blocks if key != keys.reference_key)
+
+
+def mouth_meshes(root: Any) -> Iterable[Any]:
+    if root is not None:
+        yield from (obj for obj in _objects_below(root) if mouth_key_names(obj))
+
+
 def _shape_key_matches(obj: Any) -> dict[str, str]:
-    if obj.type != "MESH" or obj.data.shape_keys is None:
-        return {}
-    key_blocks = obj.data.shape_keys.key_blocks
-    lowered = {key.name.strip().casefold(): key.name for key in key_blocks}
+    names = mouth_key_names(obj)
+    exact = {name.strip().casefold(): name for name in names}
+    normalized = defaultdict(list)
+    for name in names:
+        normalized[re.sub(r"[\s_.-]+", "", name.casefold())].append(name)
+
     matches = {}
     for channel, aliases in MMD_MORPH_ALIASES.items():
-        name = next(
-            (lowered[alias.casefold()] for alias in aliases if alias.casefold() in lowered),
-            "",
-        )
-        if name:
-            matches[channel] = name
+        vowel = channel.lower()
+        common = (f"mouth{vowel}", f"viseme{vowel}", f"vowel{vowel}", vowel * 2)
+        for alias in (*aliases, *common):
+            candidates = normalized.get(alias, ()) if alias in common else ()
+            name = exact.get(alias) or (candidates[0] if len(candidates) == 1 else "")
+            if name:
+                matches[channel] = name
+                break
     return matches
 
 
-def scan_mmd_bindings(profile: Any) -> int:
-    root = profile.root_object
-    if root is None:
-        profile.binding_status = "ERROR"
-        raise AnimationError("select an MMD model root before scanning mouth morphs")
+def best_mouth_mesh(root: Any) -> tuple[Any, dict[str, str]]:
+    candidates = ((obj, _shape_key_matches(obj)) for obj in mouth_meshes(root))
+    return max(candidates, key=lambda value: len(value[1]), default=(None, {}))
 
-    # Rescanning is a binding replacement boundary. Remove all prior
-    # profile-owned output, including legacy CLOSED bindings, before dropping
-    # the old binding records.
-    remove_profile_keyframe_bake(profile)
-    _remove_legacy_non_vowel_drivers(profile)
-    candidates = []
-    for index, obj in enumerate(_objects_below(root)):
-        matches = _shape_key_matches(obj)
-        vowel_count = sum(channel in matches for channel in VOWEL_CHANNELS)
-        if vowel_count:
-            candidates.append((vowel_count, -index, obj, matches))
-    profile.bindings.clear()
-    if not candidates:
-        profile.binding_status = "ERROR"
-        raise AnimationError("no MMD A/I/U/E/O shape keys were found below the model root")
 
-    _score, _order, target, matches = max(candidates, key=lambda value: value[:2])
-    for channel in VOWEL_CHANNELS:
-        key_name = matches.get(channel)
-        if not key_name:
-            continue
-        binding = profile.bindings.add()
-        binding.viseme_id = channel
-        binding.enabled = True
-        binding.target_kind = "SHAPE_KEY"
-        binding.target_object = target
-        binding.target_key_name = key_name
-        binding.scale = 1.0
-        binding.offset = 0.0
-        binding.minimum = 0.0
-        binding.maximum = 1.0
-        binding.note = "MMD standard morph"
+def missing_mouth_channels(profile: Any) -> tuple[str, ...]:
+    mapped = {
+        binding.viseme_id for binding in profile.bindings
+        if binding.target_kind == "SHAPE_KEY" and binding.enabled
+    }
+    return tuple(channel for channel in VOWEL_CHANNELS if channel not in mapped)
 
-    vowel_count = sum(
-        binding.viseme_id in VOWEL_CHANNELS for binding in profile.bindings
+
+def set_mouth_bindings(profile: Any, target: Any, matches: dict[str, str]) -> int:
+    names = mouth_key_names(target)
+    if any(channel not in VOWEL_CHANNELS or name not in names
+           for channel, name in matches.items()):
+        raise AnimationError("Choose existing non-Basis shape keys from the target mesh.")
+    if len(set(matches.values())) != len(matches):
+        raise AnimationError("Choose a different shape key for each vowel.")
+
+    ordered = [(channel, target, matches[channel]) for channel in VOWEL_CHANNELS
+               if channel in matches]
+    previous = [(b.viseme_id, b.target_object, b.target_key_name) for b in profile.bindings
+                if b.enabled and b.target_kind == "SHAPE_KEY"]
+    if ordered != previous or len(previous) != len(profile.bindings):
+        remove_profile_keyframe_bake(profile)
+        _remove_legacy_non_vowel_drivers(profile)
+        for clip in profile.clips:
+            had_output = bool(clip.assets) or clip.status == "BAKED"
+            remove_generated_assets(clip)
+            if had_output and clip.status == "BAKED":
+                clip.status = "RECOGNIZED" if clip.events else "DRAFT"
+        profile.bindings.clear()
+        for channel, target_object, name in ordered:
+            binding = profile.bindings.add()
+            binding.viseme_id = channel
+            binding.target_object = target_object
+            binding.target_key_name = name
+        _remove_unmanaged_profile_drivers(profile)
+
+    count = len(ordered)
+    profile.binding_status = "VALID" if count == len(VOWEL_CHANNELS) else (
+        "WARNING" if count else "ERROR"
     )
-    profile.binding_status = "VALID" if vowel_count == 5 else "WARNING"
-    return len(profile.bindings)
+    return count
+
+
+def scan_mmd_bindings(profile: Any) -> int:
+    if profile.root_object is None:
+        profile.binding_status = "ERROR"
+        raise AnimationError("Select an object before scanning mouth shape keys.")
+
+    target, matches = best_mouth_mesh(profile.root_object)
+    if not matches:
+        if not profile.bindings:
+            profile.binding_status = "ERROR"
+        raise AnimationError("No mouth shape keys matched. Use Map Vowels to assign them.")
+    return set_mouth_bindings(profile, target, matches)
 
 
 def _rna_events(clip: Any) -> list[VisemeEvent]:
@@ -1100,6 +1133,7 @@ def generate_clip(scene: Any, profile: Any, clip: Any) -> int:
         scene.frame_end,
         int(ceil(clip.start_frame + local_end_frame)),
     )
+    scene.sync_mode = "FRAME_DROP"
     return generated
 
 

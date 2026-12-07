@@ -13,7 +13,7 @@ MMD `A/I/U/E/O` mouth animation.
 - Chinese pypinyin, Japanese OpenJTalk, and English CMUdict G2P adapters.
 - Canonical IPA phonemes and consonant-aware `REST/CLOSED/A/I/U/E/O` events.
 - Bilabial `p/b/m` closure that suppresses vowels before reopening the mouth.
-- Automatic discovery of only the five MMD `あ/い/う/え/お` shape keys.
+- Automatic vowel shape-key matching on MMD and ordinary meshes, with searchable manual A/E/I/O/U mapping.
 - Direct shape-key `BAKE` output or controller-property `DRIVER` output.
 - Per-clip Actions and NLA strips with ownership-aware cleanup.
 - Bake every active-model clip into editable shape-key keyframe control points for timeline editing or VMD morph-sequence export.
@@ -29,7 +29,7 @@ MMD `A/I/U/E/O` mouth animation.
 
 1. In Blender 5.2, install `dist-addon/MMDmouth-0.6.2.zip` as an add-on.
 2. Open `3D View > Sidebar > MMD Mouth`.
-3. Select the MMD model root and add a model entry.
+3. Select an ordinary mesh or an MMD model root and add a model entry. Use `Scan` to preview automatic matches. If vowels are missing, open `Map Vowels`, choose the target mesh, and search for a shape key for each vowel. Changing the mapping clears generated mouth animation for that model; regenerate it from the existing timeline.
 4. Add a mouth clip, choose a WAV file, language, start frame, and output mode.
 5. Click `Generate Mouth`.
 6. Expand `Mouth Timeline` to adjust viseme, start, end, or weight values.

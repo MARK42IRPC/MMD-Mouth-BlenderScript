@@ -34,9 +34,12 @@ Blender UI / operators
 Python. `mmd_mouth.recognition` may import optional worker dependencies lazily.
 Only Blender integration modules import `bpy`.
 
-Recognition never touches Blender data. The worker writes JSON, and a Blender
-timer imports that JSON on the main thread. `Generate Mouth` can request a bake
-after import; `Recognize Only` stops at the editable RNA timeline.
+Recognition never touches Blender data. The worker processes audio ranges over
+30 seconds in windows, with overlap at internal boundaries and timestamps in
+the original source coordinate system. It reports progress via a small JSON
+sidecar. A Blender timer updates the sidebar and imports the final JSON on
+the main thread. Generation can request a bake after import; `Recognize Only`
+stops at the editable RNA timeline.
 
 The worker accepts uncompressed 16-bit PCM WAV. When another Blender-supported
 audio format is selected, `mmd_mouth.transcode_audio` or the generation path

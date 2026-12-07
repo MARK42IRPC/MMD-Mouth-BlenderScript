@@ -8,7 +8,23 @@ import bpy
 _DOMAIN = __package__ or "mmd_mouth"
 
 _ZH_HANS = {
-    "MMD Models": "MMD 模型",
+    "Models": "模型",
+    "Map Vowels": "映射元音",
+    "Target Mesh": "目标网格",
+    "Unmapped vowels: {}": "未映射元音：{}",
+    "No mesh with relative shape keys was found.": "未找到带相对形态键的网格。",
+    "Select an object before scanning mouth shape keys.": "扫描口型之前，请先选择物体。",
+    "No mouth shape keys matched. Use Map Vowels to assign them.": (
+        "未匹配到口型形态键，可使用「映射元音」手动指定。"
+    ),
+    "Choose a target mesh and at least one shape key.": "请选择目标网格和至少一个形态键。",
+    "Choose existing non-Basis shape keys from the target mesh.": (
+        "请从目标网格中选择已有的非基础形态键。"
+    ),
+    "Choose a different shape key for each vowel.": "请为每个元音选择不同的形态键。",
+    "Choose a target mesh and assign its shape keys to A, E, I, O, and U": (
+        "选择目标网格并将形态键分别映射到 A、E、I、O、U"
+    ),
     "Mouth Clips": "口型片段",
     "Unnamed Model": "未命名模型",
     "Unnamed Clip": "未命名片段",
@@ -79,7 +95,21 @@ _ZH_HANS = {
     "Status:": "状态：",
     "Transcript": "识别文本",
     "Runtime": "运行环境",
-    "Recognition Models": "识别模型",
+    "Speech Recognizers": "语音识别器",
+    "Audio Source": "音频来源",
+    "File List": "文件列表模式",
+    "Sequencer": "剪辑序列模式",
+    "Sequencer Track": "剪辑序列轨道",
+    "Use Matching Text": "使用匹配文案",
+    "Reference Text (Optional)": "参考文案（可选）",
+    "Generate / Regenerate Mouth": "生成/重新生成口型",
+    "Recognize audio when needed, then generate or update mouth animation": (
+        "根据需要识别音频，再生成或更新口型动画"
+    ),
+    "The selected track has no unmuted sound strips.": "所选轨道没有未静音的音频条。",
+    "The selected speech recognizer does not support matching text.": (
+        "所选语音识别器不支持匹配文案。"
+    ),
     "Add Custom": "添加自定义模型",
     "Worker Mode": "Worker 模式",
     "Worker Executable": "Worker 可执行文件",
@@ -113,6 +143,9 @@ _ZH_HANS = {
     "Unknown": "未知",
     "Ready": "就绪",
     "Running": "运行中",
+    "Recognizing audio": "正在识别音频",
+    "Recognition: {}/{}": "识别进度：{}/{}",
+    "Preparing mouth timeline": "正在整理口型时间线",
     "Missing": "缺失",
     "Error": "错误",
     "Draft": "草稿",

@@ -5,6 +5,10 @@ from __future__ import annotations
 import bpy
 from bpy.types import Panel, UIList
 
+from .animation import missing_mouth_channels
+from .operators import _active_clip
+from .sequencer import track_strips
+
 
 def _active_profile(settings):
     if not settings.model_profiles:
@@ -14,13 +18,6 @@ def _active_profile(settings):
         len(settings.model_profiles) - 1,
     )
     return settings.model_profiles[index]
-
-
-def _active_clip(profile):
-    if profile is None or not profile.clips:
-        return None
-    index = min(max(0, profile.active_clip_index), len(profile.clips) - 1)
-    return profile.clips[index]
 
 
 class MMDMOUTH_UL_models(UIList):
@@ -50,6 +47,10 @@ class MMDMOUTH_UL_models(UIList):
 
 class MMDMOUTH_UL_clips(UIList):
     bl_idname = "MMDMOUTH_UL_clips"
+
+    def filter_items(self, _context, data, propname):
+        return [0 if clip.is_vse else self.bitflag_filter_item
+                for clip in getattr(data, propname)], []
 
     def draw_item(
         self,
@@ -119,7 +120,7 @@ class MMDMOUTH_PT_main(Panel):
     def _draw_models(layout, settings):
         box = layout.box()
         header = box.row(align=True)
-        header.label(text="MMD Models")
+        header.label(text="Models")
         header.operator("mmd_mouth.add_model", text="", icon="ADD")
         header.operator("mmd_mouth.remove_model", text="", icon="REMOVE")
         box.template_list(
@@ -141,6 +142,12 @@ class MMDMOUTH_PT_main(Panel):
         row.label(text="Mouth Morphs:")
         row.label(text=profile.binding_status.title())
         row.operator("mmd_mouth.scan_bindings", text="Scan", icon="SHAPEKEY_DATA")
+        if profile.binding_status in {"WARNING", "ERROR"}:
+            missing = " / ".join(missing_mouth_channels(profile))
+            if missing:
+                label = bpy.app.translations.pgettext_iface("Unmapped vowels: {}")
+                box.label(text=label.format(missing), icon="ERROR", translate=False)
+        box.operator("mmd_mouth.map_vowels", icon="GROUP_VCOL")
         box.operator(
             "mmd_mouth.bake_all_keyframes",
             text="Bake All Keyframes",
@@ -151,42 +158,45 @@ class MMDMOUTH_PT_main(Panel):
     @staticmethod
     def _draw_clips(layout, settings, scene, profile):
         box = layout.box()
-        header = box.row(align=True)
-        header.label(text="Mouth Clips")
-        header.operator("mmd_mouth.add_clip", text="", icon="ADD")
-        header.operator("mmd_mouth.remove_clip", text="", icon="REMOVE")
+        source = box.row(align=True)
+        source.enabled = not settings.is_busy
+        source.prop(settings, "audio_mode", expand=True)
         if profile is None:
             return
-        box.template_list(
-            "MMDMOUTH_UL_clips",
-            "",
-            profile,
-            "clips",
-            profile,
-            "active_clip_index",
-            rows=4,
-        )
-
-        clip = _active_clip(profile)
+        if settings.audio_mode == "VSE":
+            track = box.row(align=True)
+            track.enabled = not settings.is_busy
+            track.prop(settings, "vse_channel")
+            strips = track_strips(scene, settings.vse_channel)
+            if not strips:
+                box.label(text="The selected track has no unmuted sound strips.", icon="INFO")
+        else:
+            header = box.row(align=True)
+            header.label(text="Mouth Clips")
+            header.operator("mmd_mouth.add_clip", text="", icon="ADD")
+            header.operator("mmd_mouth.remove_clip", text="", icon="REMOVE")
+            box.template_list(
+                "MMDMOUTH_UL_clips", "", profile, "clips", profile, "active_clip_index", rows=4,
+            )
+        clip = _active_clip(profile, settings)
         if clip is None:
+            if settings.audio_mode == "VSE":
+                box.prop(settings, "default_language_code", text="Language")
+                MMDMOUTH_PT_main._draw_generate(box, settings)
             return
-        box.prop(clip, "display_name", text="Name")
-        audio_row = box.row(align=True)
-        audio_row.prop(clip, "audio_path", text="Audio")
-        audio_row.operator(
-            "mmd_mouth.transcode_audio",
-            text="",
-            icon="FILE_REFRESH",
-        )
-        if clip.transcoded_audio_path:
-            box.label(text="Converted PCM WAV ready", icon="CHECKMARK")
-        box.prop(clip, "audio_volume", slider=True)
-        row = box.row(align=True)
-        row.prop(clip, "start_frame")
-        row.prop(clip, "language_code", text="Language")
-        row = box.row(align=True)
-        row.prop(clip, "audio_offset_sec")
-        row.prop(clip, "duration_sec")
+        if not clip.is_vse:
+            box.prop(clip, "display_name", text="Name")
+            audio_row = box.row(align=True)
+            audio_row.prop(clip, "audio_path", text="Audio")
+            audio_row.operator("mmd_mouth.transcode_audio", text="", icon="FILE_REFRESH")
+            if clip.transcoded_audio_path:
+                box.label(text="Converted PCM WAV ready", icon="CHECKMARK")
+            box.prop(clip, "audio_volume", slider=True)
+            row = box.row(align=True)
+            row.prop(clip, "start_frame")
+            row.prop(clip, "audio_offset_sec")
+            row.prop(clip, "duration_sec")
+        box.prop(clip, "language_code", text="Language")
         row = box.row(align=True)
         row.label(text="Render FPS:")
         row.label(text=f"{scene.render.fps / scene.render.fps_base:g}")
@@ -239,34 +249,17 @@ class MMDMOUTH_PT_main(Panel):
                 icon="SORTALPHA",
             )
 
-        primary = box.row()
-        primary.scale_y = 1.35
-        if settings.is_busy:
-            primary.operator("mmd_mouth.cancel", icon="CANCEL")
-        else:
-            primary.operator("mmd_mouth.generate", icon="PLAY")
-        secondary = box.row(align=True)
-        secondary.operator(
-            "mmd_mouth.regenerate",
-            text="Regenerate",
-            icon="FILE_REFRESH",
-        )
-        secondary.operator(
-            "mmd_mouth.recognize",
-            text="Recognize Only",
-            icon="SPEAKER",
-        )
+        MMDMOUTH_PT_main._draw_generate(box, settings)
+        if not clip.is_vse:
+            box.operator("mmd_mouth.recognize", text="Recognize Only", icon="SPEAKER")
         cleanup = box.row(align=True)
         cleanup.operator(
             "mmd_mouth.clear_generated",
             text="Clear Animation",
             icon="X",
         )
-        cleanup.operator(
-            "mmd_mouth.remove_clip",
-            text="Delete Clip",
-            icon="TRASH",
-        )
+        if not clip.is_vse:
+            cleanup.operator("mmd_mouth.remove_clip", text="Delete Clip", icon="TRASH")
 
         row = box.row(align=True)
         row.label(text="Status:")
@@ -279,6 +272,32 @@ class MMDMOUTH_PT_main(Panel):
             box.label(text=clip.audio_transcode_error[:120], icon="ERROR")
         if clip.last_error:
             box.label(text=clip.last_error[:120], icon="ERROR")
+
+    @staticmethod
+    def _draw_generate(box, settings):
+        primary = box.row()
+        primary.scale_y = 1.35
+        if settings.is_busy:
+            primary.operator("mmd_mouth.cancel", icon="CANCEL")
+        else:
+            primary.operator("mmd_mouth.generate", icon="PLAY")
+        if settings.is_busy:
+            translate = bpy.app.translations.pgettext_iface
+            if settings.recognition_stage == "FINALIZING":
+                label = translate("Preparing mouth timeline")
+            elif settings.recognition_total:
+                label = translate("Recognition: {}/{}").format(
+                    settings.recognition_completed, settings.recognition_total,
+                )
+            else:
+                label = translate("Recognizing audio")
+            box.progress(factor=settings.recognition_progress, type="BAR", text=label)
+        reference = box.column(align=True)
+        reference.enabled = not settings.is_busy
+        reference.prop(settings, "use_reference_text")
+        if settings.use_reference_text:
+            reference.label(text="Reference Text (Optional)")
+            reference.prop(settings, "reference_text", text="")
 
     @staticmethod
     def _draw_runtime(layout, settings):
@@ -319,7 +338,7 @@ class MMDMOUTH_PT_main(Panel):
         row.prop(
             settings,
             "show_advanced_models",
-            text="Recognition Models",
+            text="Speech Recognizers",
             icon=icon,
             emboss=False,
         )

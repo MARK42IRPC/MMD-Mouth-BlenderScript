@@ -76,7 +76,7 @@ def main() -> None:
 
     operators.start_recognition = forbidden_recognition
     require(
-        "FINISHED" in bpy.ops.mmd_mouth.regenerate(),
+        "FINISHED" in bpy.ops.mmd_mouth.generate(),
         "regenerate did not use the edited timeline",
     )
     keys = face.data.shape_keys.key_blocks
@@ -84,7 +84,7 @@ def main() -> None:
     require(keys["あ"].value < 0.1, "old A timeline position remained active")
     require(keys["お"].value < 0.1, "new O timeline started too early")
     scene.frame_set(27)
-    require(keys["お"].value > 0.9, "edited O timeline was not generated")
+    require(abs(keys["お"].value - clip.mouth_strength) < 0.02, "edited O timeline was not generated")
     require(keys["あ"].value < 0.1, "old A viseme survived regeneration")
     print("MMD_TIMELINE_REGENERATE_OK", flush=True)
 

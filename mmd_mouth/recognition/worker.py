@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import os
 import tempfile
+from time import monotonic
 from typing import Any, Dict, Sequence
 
 from ..constants import (
@@ -52,6 +53,28 @@ def _write_json_atomic(path: Path, value: Dict[str, Any]) -> None:
         raise
 
 
+def _progress_writer(path: Path):
+    last_update = -float("inf")
+    last_boundary = None
+
+    def write(fraction: float, completed: int, total: int, stage: str) -> None:
+        nonlocal last_update, last_boundary
+        now = monotonic()
+        boundary = (completed, stage)
+        if boundary == last_boundary and now - last_update < 0.25:
+            return
+        last_update, last_boundary = now, boundary
+        try:
+            _write_json_atomic(
+                path,
+                {"fraction": fraction, "completed": completed, "total": total, "stage": stage},
+            )
+        except (OSError, ValueError):
+            pass  # The progress sidecar must not determine the job outcome.
+
+    return write
+
+
 def _load_score_config(value: Dict[str, Any]) -> CandidateScoreConfig:
     return CandidateScoreConfig(
         version=int(value.get("version", CANDIDATE_SCORING_VERSION)),
@@ -82,6 +105,15 @@ def run_job(job: Dict[str, Any]) -> Dict[str, Any]:
     timeline_config = job.get("timeline_config", {})
     if not isinstance(timeline_config, dict):
         raise ValueError("job.timeline_config must be an object")
+    reference_text = job.get("reference_text", "")
+    if not isinstance(reference_text, str):
+        raise ValueError("job.reference_text must be a string")
+    progress_path = job.get("progress_path")
+    progress_kwargs = (
+        {"on_progress": _progress_writer(Path(progress_path))}
+        if isinstance(progress_path, str) and progress_path
+        else {}
+    )
     result = run_vosk_pipeline(
         audio_path,
         specs,
@@ -95,9 +127,11 @@ def run_job(job: Dict[str, Any]) -> Dict[str, Any]:
         preferred_language_code=str(
             job.get("requested_language_code", "")
         ),
+        reference_text=reference_text,
         attack_ms=float(timeline_config.get("attack_ms", DEFAULT_ATTACK_MS)),
         release_ms=float(timeline_config.get("release_ms", DEFAULT_RELEASE_MS)),
         score_config=score_config,
+        **progress_kwargs,
     )
     return {
         "ok": True,
@@ -125,6 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "ok": True,
                     "protocol_version": WORKER_PROTOCOL_VERSION,
                     "worker": "mmd_mouth.vosk",
+                    "capabilities": {"reference_text": True},
                 }
             )
         )

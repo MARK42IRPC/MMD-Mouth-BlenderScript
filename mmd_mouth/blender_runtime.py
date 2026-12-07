@@ -26,6 +26,7 @@ from .recognition.runtime import (
     resolve_worker,
 )
 from .properties import sort_clip_events
+from .sequencer import TrackAudio, mix_track
 from .transcoding import ensure_compatible_audio
 
 
@@ -36,6 +37,8 @@ class _ActiveRecognition:
     profile_id: str
     clip_id: str
     generate_after_recognition: bool = False
+    reference_text: str = ""
+    track: TrackAudio | None = None
 
 
 _MANAGER: WorkerManager | None = None
@@ -167,6 +170,10 @@ def check_worker(settings: Any) -> bool:
     settings.worker_protocol_version = int(
         payload.get("protocol_version", WORKER_PROTOCOL_VERSION)
     )
+    capabilities = payload.get("capabilities")
+    settings.worker_reference_support = (
+        isinstance(capabilities, dict) and capabilities.get("reference_text") is True
+    )
     _set_worker_state(
         settings,
         status="READY",
@@ -243,20 +250,30 @@ def _model_payloads(settings: Any, clip: Any) -> list[Dict[str, Any]]:
     return payloads
 
 
-def _job_payload(scene: Any, settings: Any, profile: Any, clip: Any) -> Dict[str, Any]:
-    audio_path = str(ensure_compatible_audio(scene, clip))
-    if clip.audio_offset_sec < 0.0:
+def reference_text(settings):
+    return settings.reference_text.strip() if settings.use_reference_text else ""
+
+
+def prepare_track_audio(scene):
+    settings = scene.mmd_mouth
+    return mix_track(scene, settings.vse_channel, _cache_directory(scene, settings))
+
+
+def _job_payload(scene, settings, profile, clip, track=None) -> Dict[str, Any]:
+    audio_path = str(track.path if track else ensure_compatible_audio(scene, clip))
+    offset = 0.0 if track else clip.audio_offset_sec
+    duration = track.duration_sec if track else clip.duration_sec
+    if offset < 0.0:
         raise ValueError("audio offset must be non-negative")
-    end_sec = None
-    if clip.duration_sec > 0.0:
-        end_sec = clip.audio_offset_sec + clip.duration_sec
+    end_sec = offset + duration if duration > 0.0 else None
     return {
         "protocol_version": WORKER_PROTOCOL_VERSION,
         "audio_path": audio_path,
         "models": _model_payloads(settings, clip),
         "segment_id": f"{clip.clip_id}:segment-0001",
-        "start_sec": clip.audio_offset_sec,
+        "start_sec": offset,
         "end_sec": end_sec,
+        "reference_text": reference_text(settings),
         "requested_language_code": clip.language_code,
         "timeline_config": {
             "attack_ms": clip.attack_ms,
@@ -294,6 +311,7 @@ def start_recognition(
     clip: Any,
     *,
     generate_after_recognition: bool = False,
+    track: TrackAudio | None = None,
 ) -> str:
     """Start one recognition task and arrange main-thread result polling."""
 
@@ -310,14 +328,25 @@ def start_recognition(
             error=resolution.reason,
         )
         raise WorkerRuntimeError(resolution.reason)
-    if settings.worker_status != "READY":
+    requested_text = reference_text(settings)
+    if settings.worker_status != "READY" or (requested_text and not settings.worker_reference_support):
         if not check_worker(settings):
             raise WorkerRuntimeError(
                 settings.worker_last_error or "worker health check failed"
             )
         resolution = resolve_for_settings(settings)
 
-    job = _job_payload(scene, settings, profile, clip)
+    if requested_text and not settings.worker_reference_support:
+        raise WorkerRuntimeError("The selected speech recognizer does not support matching text.")
+    job = _job_payload(scene, settings, profile, clip, track)
+    if not track and clip.transcoded_audio_path:
+        from .audio import AudioPreviewError, sync_clip_audio
+
+        try:
+            sync_clip_audio(scene, clip)
+            clip.audio_preview_error = ""
+        except AudioPreviewError as exc:
+            clip.audio_preview_error = str(exc)
     cache_directory = _cache_directory(scene, settings)
     task = _manager().start(
         job,
@@ -330,6 +359,10 @@ def start_recognition(
     clip.cache_path = str(task.output_path)
     clip.status = "RUNNING"
     clip.last_error = ""
+    settings.recognition_progress = 0.0
+    settings.recognition_completed = 0
+    settings.recognition_total = 0
+    settings.recognition_stage = ""
     settings.is_busy = True
     settings.worker_task_id = task.task_id
     settings.worker_status = "RUNNING"
@@ -339,6 +372,8 @@ def start_recognition(
         profile_id=profile.profile_id,
         clip_id=clip.clip_id,
         generate_after_recognition=generate_after_recognition,
+        reference_text=requested_text,
+        track=track,
     )
     _register_timer()
     _tag_redraw()
@@ -504,6 +539,12 @@ def _finish_active(result: Any) -> None:
                 result.payload or {},
                 active.task.output_path,
             )
+            if active.track:
+                clip.start_frame = active.track.start_frame
+                clip.duration_sec = active.track.duration_sec
+                clip.audio_hash = active.track.digest
+            clip.used_reference_text = active.reference_text
+            clip.recognition_dirty = False
             settings.worker_status = "READY"
             settings.worker_last_error = ""
         except (TypeError, ValueError, KeyError) as exc:
@@ -535,6 +576,18 @@ def _poll_timer() -> float | None:
         return None
     result = _manager().poll(_ACTIVE.task)
     if result.state == "RUNNING":
+        scene = bpy.data.scenes.get(_ACTIVE.scene_name)
+        if scene is not None and result.progress is not None:
+            settings = scene.mmd_mouth
+            fraction, completed, total, stage = result.progress
+            current = (settings.recognition_progress, settings.recognition_completed,
+                       settings.recognition_total, settings.recognition_stage)
+            if current[1:] != (completed, total, stage) or abs(current[0] - fraction) > 1e-5:
+                settings.recognition_progress = fraction
+                settings.recognition_completed = completed
+                settings.recognition_total = total
+                settings.recognition_stage = stage
+                _tag_redraw()
         return 0.15
     _finish_active(result)
     return None

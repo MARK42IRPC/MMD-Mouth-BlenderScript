@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 import math
 from typing import Dict, Iterable, Mapping, Sequence, Tuple
+import unicodedata
 
 from ..constants import CANDIDATE_SCORING_VERSION
 from ..core.schema import RecognitionCandidate
@@ -162,18 +164,31 @@ def score_candidate(
     return candidate
 
 
+def _normalize_transcript(text: str) -> str:
+    """Keep letters, numbers and marks without imposing word boundaries."""
+
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKC", folded)
+        if unicodedata.category(char)[0] in "LMN"
+    )
+
+
 def select_candidates(
     candidates: Sequence[RecognitionCandidate],
     *,
     calibrations: Mapping[str, Tuple[float, float]] | None = None,
     priorities: Mapping[str, int] | None = None,
     preferred_language_code: str = "",
+    reference_text: str = "",
     config: CandidateScoreConfig | None = None,
 ) -> list[RecognitionCandidate]:
     """Score candidates and select one winner for each segment.
 
     ``calibrations`` maps model ID to ``(bias, temperature)``. All candidates
-    remain in the input collection; only their ``selected`` flag changes.
+    remain in the input collection. A non-empty normalized reference ranks
+    recognized transcripts before the existing score-based ordering.
     """
 
     config = config or CandidateScoreConfig()
@@ -193,17 +208,31 @@ def select_candidates(
         candidate.selected = False
         grouped.setdefault(candidate.segment_id, []).append(candidate)
 
+    reference = _normalize_transcript(reference_text)
+    matcher = SequenceMatcher(b=reference, autojunk=False) if reference else None
+
+    def rank(item: RecognitionCandidate) -> tuple[float, float, float, float, int]:
+        similarity = 0.0
+        if matcher is not None:
+            transcript = _normalize_transcript(
+                " ".join(word.text for word in item.words)
+            )
+            if transcript == reference:
+                similarity = 1.0
+            else:
+                matcher.set_seq1(transcript)
+                similarity = matcher.ratio()
+        return (
+            similarity,
+            item.selection_score,
+            item.normalized_score,
+            item.raw_score,
+            priorities.get(item.model_id, 0),
+        )
+
     winners = []
     for group in grouped.values():
-        winner = max(
-            group,
-            key=lambda item: (
-                item.selection_score,
-                item.normalized_score,
-                item.raw_score,
-                priorities.get(item.model_id, 0),
-            ),
-        )
+        winner = max(group, key=rank)
         winner.selected = True
         winners.append(winner)
     return sorted(winners, key=lambda item: item.start_sec)

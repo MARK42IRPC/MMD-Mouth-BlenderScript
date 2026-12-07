@@ -54,10 +54,8 @@ class UiContractTests(unittest.TestCase):
             'return _execute_generate(self, context, reuse_timeline=True)',
             source,
         )
-        self.assertIn(
-            'if clip.events and (reuse_timeline or clip.status != "STALE"):',
-            source,
-        )
+        self.assertIn('or clip.used_reference_text != reference_text(settings)', source)
+        self.assertNotIn('"mmd_mouth.regenerate"', UI_MODULE.read_text(encoding="utf-8"))
 
     def test_model_draw_exposes_all_keyframe_bake(self) -> None:
         source = UI_MODULE.read_text(encoding="utf-8")
