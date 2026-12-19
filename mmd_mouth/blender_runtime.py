@@ -25,8 +25,8 @@ from .recognition.runtime import (
     WorkerTask,
     resolve_worker,
 )
-from .properties import sort_clip_events
-from .sequencer import TrackAudio, mix_track
+from .properties import batch_event_updates, sort_clip_events
+from .sequencer import TrackAudio, clear_mix_cache, mix_track
 from .transcoding import ensure_compatible_audio
 
 
@@ -68,11 +68,16 @@ def _absolute_path(value: str) -> str:
     return bpy.path.abspath(value)
 
 
-def _tag_redraw() -> None:
+def _tag_redraw(*, progress_only: bool = False) -> None:
     try:
         for window in bpy.context.window_manager.windows:
             for area in window.screen.areas:
-                area.tag_redraw()
+                if not progress_only:
+                    area.tag_redraw()
+                elif area.type == "VIEW_3D":
+                    for region in area.regions:
+                        if region.type == "UI":
+                            region.tag_redraw()
     except (AttributeError, RuntimeError):
         pass
 
@@ -430,7 +435,7 @@ def _copy_event(clip: Any, value: Dict[str, Any]) -> None:
     event = clip.events.add()
     event.viseme_id = str(value.get("viseme_id", "REST"))
     event.start_sec = float(value.get("start_sec", 0.0))
-    event.end_sec = float(value.get("end_sec", event.start_sec))
+    event.end_sec = max(event.start_sec, float(value.get("end_sec", event.start_sec)))
     event.weight = float(value.get("weight", 1.0))
     event.confidence = float(value.get("confidence", 0.0))
     event.source = str(value.get("source", "G2P"))
@@ -473,9 +478,10 @@ def _import_document(
     for value in document.get("phonemes", []):
         if isinstance(value, dict):
             _copy_phoneme(clip, value)
-    for value in document.get("events", []):
-        if isinstance(value, dict):
-            _copy_event(clip, value)
+    with batch_event_updates():
+        for value in document.get("events", []):
+            if isinstance(value, dict):
+                _copy_event(clip, value)
     sort_clip_events(clip)
     clip.active_event_index = 0
     words = [
@@ -489,12 +495,14 @@ def _import_document(
     clip.recognizer_model_id = str(document.get("model_id", ""))
     recognized_language = str(document.get("language_code", clip.language_code))
     valid_languages = {item[0] for item in LANGUAGE_ITEMS}
-    if clip.language_code != "AUTO" and recognized_language in valid_languages:
+    if (
+        clip.language_code not in {"AUTO", recognized_language}
+        and recognized_language in valid_languages
+    ):
         clip.language_code = recognized_language
-    clip.duration_sec = max(
-        clip.duration_sec,
-        float(document.get("audio_duration_sec", 0.0)),
-    )
+    duration = float(document.get("audio_duration_sec", 0.0))
+    if duration > clip.duration_sec:
+        clip.duration_sec = duration
     clip.event_count = len(clip.events)
     clip.phoneme_count = len(clip.phonemes)
     clip.candidate_scoring_version = int(
@@ -587,7 +595,7 @@ def _poll_timer() -> float | None:
                 settings.recognition_completed = completed
                 settings.recognition_total = total
                 settings.recognition_stage = stage
-                _tag_redraw()
+                _tag_redraw(progress_only=True)
         return 0.15
     _finish_active(result)
     return None
@@ -621,6 +629,7 @@ def cancel_active(scene: Any | None = None) -> bool:
 
 @persistent
 def _history_change_pre(_unused: Any) -> None:
+    clear_mix_cache()
     if _ACTIVE is not None:
         cancel_active()
 
@@ -707,6 +716,7 @@ def shutdown() -> None:
     """Stop a running worker before the add-on unregisters its RNA classes."""
 
     global _MANAGER, _ACTIVE, _TIMER_REGISTERED
+    clear_mix_cache()
     if _ACTIVE is not None:
         _manager().cancel(_ACTIVE.task)
         _ACTIVE = None

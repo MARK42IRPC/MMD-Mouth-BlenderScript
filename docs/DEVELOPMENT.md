@@ -11,7 +11,7 @@ Current persisted contract versions:
 
 | Contract | Version |
 | --- | --- |
-| Add-on | `0.6.2` |
+| Add-on | `0.6.3` |
 | RNA / JSON schema | `5` |
 | Viseme timeline | `4` |
 | Worker protocol | `2` |
@@ -77,11 +77,17 @@ vowel weights so a transition does not accumulate extra mouth opening.
 and editable; transition windows are added only while generating Blender
 curves.
 
-The panel's expandable mouth timeline is the editable generation input. Event
-changes are sorted by start time and mark an already recognized/baked clip
-stale. `Regenerate` intentionally uses the existing event collection even when
-the clip is stale; `Generate` may start recognition when recognition inputs are
-stale.
+The panel's expandable mouth timeline is the editable generation input. During
+import, populate complete RNA records inside `batch_event_updates()` and sort
+once afterwards. A time edit moves just the affected event. Blender collection
+pointers identify slots, so selection follows the original index across moves.
+Frame sampling evaluates only events whose transition windows cover that frame.
+
+`Regenerate` and Shift-click on the main button require an existing timeline.
+They skip audio preparation and recognition even when the inputs are stale.
+A normal click checks the inputs. For an unanimated VSE track the most recent
+mix can be reused if the source file stamps, strips, scene settings and cached
+WAV still match. History changes and loading a file drop this in-memory entry.
 
 ## Blender Animation
 
@@ -145,7 +151,7 @@ py -3.11 -m venv .venv-worker
 
 `build_worker.ps1` replaces only `build-worker` output and the add-on-owned
 `mmd_mouth/runtime/mmd_mouth_worker` directory. `build_addon.ps1` stages source,
-worker, and model ZIPs into `dist-addon/MMDmouth-0.6.2.zip`.
+worker, and model ZIPs into `dist-addon/MMDmouth-0.6.3.zip`.
 
 ## Verification
 
@@ -160,6 +166,8 @@ if (-not $blender) { throw "Set MMD_MOUTH_BLENDER to the Blender 5.2 executable"
 & $blender --background --factory-startup --python tests\blender_bake_all_keyframes.py
 & $blender --background --factory-startup --python tests\blender_undo_runtime.py
 & $blender --background --factory-startup --python tests\blender_generate_e2e.py
+& $blender --background --factory-startup --python-exit-code 1 --python tests\blender_long_timeline.py
+& $blender --background --factory-startup --python-exit-code 1 --python tests\blender_long_recognition.py
 ```
 
 The packaged-language test exercises all three model ZIPs and all three G2P

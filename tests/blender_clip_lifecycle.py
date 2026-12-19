@@ -114,6 +114,12 @@ def main() -> None:
         require(audio_strip.frame_final_start == 18, "audio start frame was not synced")
         require(audio_strip.frame_final_duration == 30, "audio duration was not synced")
     require(abs(audio_strip.volume - 0.35) < 1e-6, "preview volume was not synced")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        audio_strip.frame_final_duration = 22
+        clip.audio_volume = 0.5
+        require(audio_strip.frame_final_duration == 22, "volume edit reset the trimmed preview")
+        audio_strip.frame_final_duration = 30
 
     add_event(clip, "A", 0.35, 1.05)
     add_event(clip, "CLOSED", 0.65, 0.8)

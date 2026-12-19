@@ -44,6 +44,13 @@ def _available_channel(editor: Any, preferred: int = 0) -> int:
     raise AudioPreviewError("the sequencer has no free channel for the audio preview")
 
 
+def update_preview_volume(scene: Any, clip: Any) -> None:
+    """Volume changes never reopen audio or reset the preview's timing."""
+    for strip in _owned_strips(scene, clip.clip_id):
+        if strip.type == "SOUND":
+            strip.volume = clip.audio_volume
+
+
 def remove_clip_audio(scene: Any, clip: Any) -> int:
     """Remove only VSE strips carrying this clip's ownership marker."""
 
@@ -144,4 +151,5 @@ __all__ = [
     "CLIP_ID_KEY",
     "remove_clip_audio",
     "sync_clip_audio",
+    "update_preview_volume",
 ]

@@ -8,7 +8,7 @@ import bpy
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ARCHIVE = ROOT / "dist" / "MMDmouth-0.6.2.zip"
+ARCHIVE = ROOT / "dist-addon" / "MMDmouth-0.6.3.zip"
 AUTO = dict(zip("AEIOU", ("Mouth_A", "VISeme-E", "I", "oo", "Vowel U")))
 CUSTOM = dict(zip("AEIOU", ("Wide Jaw", "Side Smile", "Grin", "Round Lips", "Pucker")))
 

@@ -74,6 +74,7 @@ def main() -> None:
     clip.display_name = "Smoke Clip"
     clip.start_frame = 12
     clip.duration_sec = 1.0
+    clip.mouth_strength = 1.0
     add_event(clip, "A", 0.1, 0.8)
     add_event(clip, "CLOSED", 0.45, 0.65)
 

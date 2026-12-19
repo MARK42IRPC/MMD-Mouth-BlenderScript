@@ -1,5 +1,6 @@
 """Verify live progress and timestamps from a real worker on long speech."""
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -12,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = Path(os.environ.get("MMD_MOUTH_TEST_PACKAGE", ROOT)).resolve()
 sys.path.insert(0, str(PACKAGE_ROOT))
 
-import mmd_mouth
-from mmd_mouth import blender_runtime as runtime
+import mmd_mouth  # noqa: E402
+from mmd_mouth import blender_runtime as runtime  # noqa: E402
 
 
 def main():
@@ -47,10 +48,13 @@ def main():
     assert bpy.ops.mmd_mouth.generate() == {"FINISHED"}
     assert settings.is_busy and clip.status == "RUNNING"
     progress = []
+    max_poll = 0
     deadline = time.monotonic() + 150
     while settings.is_busy and time.monotonic() < deadline:
         scene.frame_set(90 + len(progress) % 17)
+        started = time.perf_counter()
         runtime._poll_timer()
+        max_poll = max(max_poll, time.perf_counter() - started)
         if settings.is_busy and settings.recognition_total:
             progress.append((settings.recognition_progress, settings.recognition_total))
         time.sleep(0.04)
@@ -63,7 +67,15 @@ def main():
     end_times = [event.end_sec for event in clip.events]
     assert min(end_times) >= 5 and max(end_times) > 65, (min(end_times), max(end_times))
     assert len(clip.assets) == 1 and clip.start_frame == 90
-    print(f"MMD_LONG_RECOGNITION_OK chunks=3 progress_updates={len(progress)} events={len(clip.events)}", flush=True)
+    document = json.loads(Path(clip.cache_path).read_text(encoding="utf-8"))["document"]
+    assert len(document["events"]) == clip.event_count == len(clip.events)
+    assert sorted((e.source_index, e.viseme_id, e.source_text) for e in clip.events) == sorted(
+        (e["source_index"], e["viseme_id"], e["source_text"]) for e in document["events"]
+    )
+    print(
+        f"MMD_LONG_RECOGNITION_OK chunks=3 progress_updates={len(progress)} "
+        f"events={len(clip.events)} max_poll={max_poll:.3f}s", flush=True,
+    )
 
 
 main()

@@ -11,7 +11,7 @@ import bpy
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIO = ROOT / "zh_vo_MAIN_YHX_2_7.wav"
-ARCHIVE = ROOT / "dist" / "MMDmouth-0.6.2.zip"
+ARCHIVE = ROOT / "dist-addon" / "MMDmouth-0.6.3.zip"
 
 
 def wait(runtime):
@@ -76,6 +76,13 @@ def main():
     assert any(samples[:rate * 2]), "first strip missing"
     assert not any(samples[rate * 5:rate * 7]), "audio leaked from the other track into the gap"
     assert any(samples[rate * 10:]), "second strip missing"
+    assert runtime.prepare_track_audio(scene) is track, "static track was mixed twice"
+    first.volume = 0.4
+    changed = runtime.prepare_track_audio(scene)
+    assert changed.digest != track.digest, "strip volume change reused stale audio"
+    first.volume = 1.0
+    restored = runtime.prepare_track_audio(scene)
+    assert restored.digest == track.digest
 
     settings.use_reference_text = True
     settings.reference_text = "你好，这是口型匹配测试。"
@@ -95,13 +102,21 @@ def main():
     scene.sync_mode = "NONE"
     assert bpy.ops.mmd_mouth.generate() == {"FINISHED"}
     assert not settings.is_busy and clip.cache_path == path
+    assert runtime.prepare_track_audio(scene) is restored, "timeline edit invalidated static audio"
     assert abs(clip.events[0].weight - 0.42) < 1e-6
     assert scene.sync_mode == "FRAME_DROP"
+    scene.render.fps = 25
+    assert runtime.prepare_track_audio(scene) is not restored, "FPS change reused stale audio"
+    scene.render.fps = 30
 
     settings.audio_mode = "FILES"
     assert bpy.ops.mmd_mouth.add_event() == {"FINISHED"}
     assert len(file_clip.events) == 1
-    print("MMD_SEQUENCER_E2E_OK", bpy.app.version_string, len(clip.events), flush=True)
+    profile.active_clip_index = 1
+    assert bpy.ops.mmd_mouth.remove_clip() == {"FINISHED"}
+    assert len(profile.clips) == 1 and profile.clips[0].is_vse
+    assert not bpy.ops.mmd_mouth.remove_clip.poll()
+    print("MMD_SEQUENCER_E2E_OK", bpy.app.version_string, len(profile.clips[0].events), flush=True)
 
 
 main()

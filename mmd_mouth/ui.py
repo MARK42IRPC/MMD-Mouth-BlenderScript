@@ -7,7 +7,7 @@ from bpy.types import Panel, UIList
 
 from .animation import missing_mouth_channels
 from .operators import _active_clip
-from .sequencer import track_strips
+from .sequencer import iter_track_strips
 
 
 def _active_profile(settings):
@@ -167,8 +167,7 @@ class MMDMOUTH_PT_main(Panel):
             track = box.row(align=True)
             track.enabled = not settings.is_busy
             track.prop(settings, "vse_channel")
-            strips = track_strips(scene, settings.vse_channel)
-            if not strips:
+            if not settings.is_busy and not any(iter_track_strips(scene, settings.vse_channel)):
                 box.label(text="The selected track has no unmuted sound strips.", icon="INFO")
         else:
             header = box.row(align=True)
@@ -250,6 +249,8 @@ class MMDMOUTH_PT_main(Panel):
             )
 
         MMDMOUTH_PT_main._draw_generate(box, settings)
+        if clip.events and not settings.is_busy:
+            box.label(text="Shift-click to use the current timeline only", icon="INFO")
         if not clip.is_vse:
             box.operator("mmd_mouth.recognize", text="Recognize Only", icon="SPEAKER")
         cleanup = box.row(align=True)

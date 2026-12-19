@@ -8,7 +8,7 @@ import sys
 bl_info = {
     "name": "MMD Mouth",
     "author": "MMD Mouth contributors",
-    "version": (0, 6, 2),
+    "version": (0, 6, 3),
     "blender": (5, 2, 0),
     "location": "3D View > Sidebar > MMD Mouth",
     "description": "Speech-driven MMD mouth animation",
@@ -19,8 +19,10 @@ bl_info = {
 
 _MODULE_LOAD_ORDER = (
     "constants",
+    "core.timeline",
     "transcoding",
     "audio",
+    "sequencer",
     "animation",
     "bundled_models",
     "migrations",

@@ -14,8 +14,8 @@ import bpy
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import mmd_mouth
-from mmd_mouth import transcoding
+import mmd_mouth  # noqa: E402
+from mmd_mouth import transcoding  # noqa: E402
 
 
 def main():

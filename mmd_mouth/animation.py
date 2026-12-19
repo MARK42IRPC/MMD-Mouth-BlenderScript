@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import defaultdict
 from math import ceil
+from operator import itemgetter
 import re
 from typing import Any, Iterable, Sequence
 from uuid import uuid4
@@ -33,30 +34,41 @@ _KEYFRAME_BAKE_PROFILE = "mmd_mouth_profile_id"
 
 
 def _objects_below(root: Any) -> Iterable[Any]:
-    stack = [root]
-    seen = set()
+    yield root
+    # Object.children scans all Blender objects on every access.
+    children = defaultdict(list)
+    for obj in bpy.data.objects:
+        if obj.parent is not None:
+            children[obj.parent].append(obj)
+    stack = list(reversed(children[root]))
+    seen = {root}
     while stack:
         current = stack.pop()
-        pointer = current.as_pointer()
-        if pointer in seen:
+        if current in seen:
             continue
-        seen.add(pointer)
+        seen.add(current)
         yield current
-        stack.extend(reversed(list(current.children)))
+        stack.extend(reversed(children.get(current, ())))
+
+
+def is_mouth_mesh(obj: Any) -> bool:
+    if obj is None or obj.type != "MESH":
+        return False
+    keys = obj.data.shape_keys
+    return keys is not None and keys.use_relative and len(keys.key_blocks) > 1
 
 
 def mouth_key_names(obj: Any) -> tuple[str, ...]:
-    if obj is None or obj.type != "MESH":
+    if not is_mouth_mesh(obj):
         return ()
     keys = obj.data.shape_keys
-    if keys is None or not keys.use_relative:
-        return ()
-    return tuple(key.name for key in keys.key_blocks if key != keys.reference_key)
+    basis = keys.reference_key
+    return tuple(key.name for key in keys.key_blocks if key != basis)
 
 
 def mouth_meshes(root: Any) -> Iterable[Any]:
     if root is not None:
-        yield from (obj for obj in _objects_below(root) if mouth_key_names(obj))
+        yield from (obj for obj in _objects_below(root) if is_mouth_mesh(obj))
 
 
 def _shape_key_matches(obj: Any) -> dict[str, str]:
@@ -80,8 +92,14 @@ def _shape_key_matches(obj: Any) -> dict[str, str]:
 
 
 def best_mouth_mesh(root: Any) -> tuple[Any, dict[str, str]]:
-    candidates = ((obj, _shape_key_matches(obj)) for obj in mouth_meshes(root))
-    return max(candidates, key=lambda value: len(value[1]), default=(None, {}))
+    best, matches = None, {}
+    for obj in mouth_meshes(root):
+        found = _shape_key_matches(obj)
+        if best is None or len(found) > len(matches):
+            best, matches = obj, found
+            if len(matches) == len(VOWEL_CHANNELS):
+                break
+    return best, matches
 
 
 def missing_mouth_channels(profile: Any) -> tuple[str, ...]:
@@ -143,16 +161,7 @@ def scan_mmd_bindings(profile: Any) -> int:
 def _rna_events(clip: Any) -> list[VisemeEvent]:
     offset = max(0.0, float(clip.audio_offset_sec))
     result = []
-    ordered_events = sorted(
-        clip.events,
-        key=lambda value: (
-            float(value.start_sec),
-            float(value.end_sec),
-            int(value.source_index),
-            value.viseme_id,
-        ),
-    )
-    for value in ordered_events:
+    for value in clip.events:
         end_sec = max(0.0, float(value.end_sec) - offset)
         start_sec = min(end_sec, max(0.0, float(value.start_sec) - offset))
         result.append(
@@ -247,6 +256,13 @@ def _reduce_curve_samples(
                 largest_error = error
                 largest_index = index
         if largest_index is not None:
+            # Repeated syllables can put the largest error just one peak
+            # from the edge on every pass. Bound the split imbalance on
+            # long curves and recheck both halves at the same tolerance.
+            count = right_index - left_index
+            smaller = min(largest_index - left_index, right_index - largest_index)
+            if count > 256 and smaller < count // 4:
+                largest_index = (left_index + right_index) // 2
             keep.add(largest_index)
             pending.append((left_index, largest_index))
             pending.append((largest_index, right_index))
@@ -906,8 +922,7 @@ def _sample_value_at(
         return samples[0][1] if samples else 0.0
     if frame >= samples[-1][0]:
         return samples[-1][1]
-    frames = [sample[0] for sample in samples]
-    right_index = bisect_right(frames, frame)
+    right_index = bisect_right(samples, frame, key=itemgetter(0))
     left_frame, left_value = samples[right_index - 1]
     right_frame, right_value = samples[right_index]
     span = right_frame - left_frame

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
+
 import bpy
 from bpy.props import (
     BoolProperty,
@@ -53,20 +56,19 @@ def _mark_timeline_stale(clip, _context):
 
 
 def _mark_recognition_stale(clip, context):
-    clip.recognition_dirty = True
+    # No timeline exists to invalidate while setting up a new clip. A manual
+    # timeline created afterwards must remain usable with its audio preview.
+    clip.recognition_dirty = bool(clip.events)
     _mark_timeline_stale(clip, context)
 
 
-def _sync_audio_preview(clip, context):
+def _sync_audio_preview(clip):
     if clip.is_vse:
-        return
-    scene = getattr(context, "scene", None)
-    if scene is None:
         return
     from .audio import AudioPreviewError, sync_clip_audio
 
     try:
-        sync_clip_audio(scene, clip)
+        sync_clip_audio(clip.id_data, clip)
         clip.audio_preview_error = ""
     except AudioPreviewError as exc:
         clip.audio_preview_error = str(exc)
@@ -76,27 +78,29 @@ def _update_audio_path(clip, context):
     clip.transcoded_audio_path = ""
     clip.audio_transcode_error = ""
     _mark_recognition_stale(clip, context)
-    _sync_audio_preview(clip, context)
+    _sync_audio_preview(clip)
 
 
 def _update_audio_window(clip, context):
     if not clip.is_vse:
         _mark_recognition_stale(clip, context)
-        _sync_audio_preview(clip, context)
+        _sync_audio_preview(clip)
 
 
-def _update_start_frame(clip, context):
-    _sync_audio_preview(clip, context)
+def _update_start_frame(clip, _context):
+    _sync_audio_preview(clip)
     from .animation import move_generated_assets
 
     move_generated_assets(clip)
-    profile = _find_clip_profile(clip)
-    if profile is not None and profile.keyframe_assets and clip.status == "BAKED":
+    if clip.status == "BAKED" and _find_clip_profile(clip).keyframe_assets:
         clip.status = "STALE"
 
 
-def _update_audio_volume(clip, context):
-    _sync_audio_preview(clip, context)
+def _update_audio_volume(clip, _context):
+    if not clip.is_vse:
+        from .audio import update_preview_volume
+
+        update_preview_volume(clip.id_data, clip)
 
 
 def _reset_model_bindings(profile, _context):
@@ -104,72 +108,88 @@ def _reset_model_bindings(profile, _context):
     profile.binding_status = "UNSCANNED"
 
 
-def _find_event_clip(event):
-    pointer = event.as_pointer()
-    for scene in getattr(bpy.data, "scenes", ()):
-        settings = getattr(scene, "mmd_mouth", None)
-        if settings is None:
-            continue
-        for profile in settings.model_profiles:
-            for clip in profile.clips:
-                if any(item.as_pointer() == pointer for item in clip.events):
-                    return clip
-    return None
+_updating_events = False
+
+
+@contextmanager
+def batch_event_updates():
+    """Let the caller finish writing whole events before ordering them."""
+    global _updating_events
+    previous = _updating_events
+    _updating_events = True
+    try:
+        yield
+    finally:
+        _updating_events = previous
 
 
 def _find_clip_profile(clip):
-    pointer = clip.as_pointer()
-    for scene in getattr(bpy.data, "scenes", ()):
-        settings = getattr(scene, "mmd_mouth", None)
-        if settings is None:
-            continue
-        for profile in settings.model_profiles:
-            if any(item.as_pointer() == pointer for item in profile.clips):
-                return profile
-    return None
+    profile_path, _ = clip.path_from_id().rsplit(".clips[", 1)
+    return clip.id_data.path_resolve(profile_path)
+
+
+def _event_key(event):
+    return event.start_sec, event.end_sec, event.source_index, event.viseme_id
 
 
 def sort_clip_events(clip) -> None:
-    """Keep the editable event collection in chronological order."""
-
-    if len(clip.events) < 2:
+    """Sort once, tracking original indices since RNA pointers identify slots."""
+    keys = [_event_key(event) for event in clip.events]
+    current = list(range(len(keys)))
+    ordered = sorted(current, key=keys.__getitem__)
+    if ordered == current:
         return
-    active_pointer = None
-    active_index = int(getattr(clip, "active_event_index", 0))
-    if 0 <= active_index < len(clip.events):
-        active_pointer = clip.events[active_index].as_pointer()
-    ordered = sorted(
-        list(clip.events),
-        key=lambda item: (
-            float(item.start_sec),
-            float(item.end_sec),
-            int(item.source_index),
-            item.viseme_id,
-        ),
-    )
-    for target_index, item in enumerate(ordered):
-        current_index = next(
-            index
-            for index, current in enumerate(clip.events)
-            if current.as_pointer() == item.as_pointer()
-        )
-        if current_index != target_index:
-            clip.events.move(current_index, target_index)
-    if active_pointer is not None:
-        clip.active_event_index = next(
-            index
-            for index, item in enumerate(clip.events)
-            if item.as_pointer() == active_pointer
-        )
+    active = clip.active_event_index
+    for target, original in enumerate(ordered):
+        if current[target] != original:
+            source = current.index(original, target + 1)
+            clip.events.move(source, target)
+            current.insert(target, current.pop(source))
+    if active < len(ordered):
+        clip.active_event_index = ordered.index(active)
+
+
+def _reposition_event(clip, index):
+    """Only one event can be out of order after a time edit."""
+    events = clip.events
+    key = _event_key(events[index])
+    if index > 0 and _event_key(events[index - 1]) > key:
+        target = bisect_right(events, key, hi=index, key=_event_key)
+    elif index + 1 < len(events) and _event_key(events[index + 1]) < key:
+        target = bisect_left(events, key, lo=index + 1, key=_event_key) - 1
+    else:
+        return
+    active = clip.active_event_index
+    events.move(index, target)
+    if active == index:
+        clip.active_event_index = target
+    elif target <= active < index:
+        clip.active_event_index = active + 1
+    elif index < active <= target:
+        clip.active_event_index = active - 1
+
+
+def _event_location(event):
+    clip_path, slot = event.path_from_id().rsplit(".events[", 1)
+    clip = event.id_data.path_resolve(clip_path)
+    index = int(slot[:-1]) if slot[:-1].isdigit() else clip.events.find(event.name)
+    return clip, index
+
+
+def _update_event_value(event, context):
+    if not _updating_events:
+        clip, _ = _event_location(event)
+        _mark_timeline_stale(clip, context)
 
 
 def _update_event_timeline(event, context):
-    clip = _find_event_clip(event)
-    if clip is None:
+    if _updating_events:
         return
+    clip, index = _event_location(event)
     if event.end_sec < event.start_sec:
-        event.end_sec = event.start_sec
-    sort_clip_events(clip)
+        with batch_event_updates():
+            event.end_sec = event.start_sec
+    _reposition_event(clip, index)
     _mark_timeline_stale(clip, context)
 
 
@@ -178,7 +198,7 @@ class MMDMouthVisemeEvent(PropertyGroup):
         name="Viseme",
         items=VISEME_ITEMS,
         default="REST",
-        update=_update_event_timeline,
+        update=_update_event_value,
     )
     start_sec: FloatProperty(
         name="Start (s)",
@@ -200,7 +220,7 @@ class MMDMouthVisemeEvent(PropertyGroup):
         max=1.0,
         default=1.0,
         precision=4,
-        update=_update_event_timeline,
+        update=_update_event_value,
     )
     confidence: FloatProperty(
         name="Confidence",
@@ -492,6 +512,7 @@ class MMDMouthClip(PropertyGroup):
         soft_max=1.5,
         default=DEFAULT_MOUTH_STRENGTH,
         precision=3,
+        update=_mark_timeline_stale,
     )
     attack_ms: FloatProperty(
         name="Transition In (ms)",
@@ -566,6 +587,7 @@ class MMDMouthClip(PropertyGroup):
         name="Generation Mode",
         items=GENERATION_MODE_ITEMS,
         default=DEFAULT_GENERATION_MODE,
+        update=_mark_timeline_stale,
     )
     timeline_version: IntProperty(
         name="Timeline Version",

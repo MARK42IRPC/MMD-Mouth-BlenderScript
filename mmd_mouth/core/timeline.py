@@ -223,7 +223,8 @@ def sample_viseme_channels(
 ) -> Mapping[str, list[tuple[float, float]]]:
     if fps <= 0.0:
         raise ValueError("effective FPS must be positive")
-    event_list = list(events)
+    event_list = sorted(events, key=lambda event: event.start_sec)
+    attack_sec = max(0.0, attack_ms) / 1000.0
     release_sec = max(0.0, release_ms) / 1000.0
     has_outer_release = easing_mode != "LINEAR" or any(
         event.viseme_id not in VOWEL_CHANNELS for event in event_list
@@ -238,10 +239,19 @@ def sample_viseme_channels(
     )
     frame_count = max(1, int(ceil(timeline_end * fps)))
     sampled = {channel: [] for channel in VISEME_CHANNELS}
+    # Sweep the timeline once. Windows may overlap and end out of order.
+    pending = iter(event_list)
+    upcoming = next(pending, None)
+    active = []
     for frame in range(frame_count + 1):
+        time_sec = frame / fps
+        while upcoming is not None and upcoming.start_sec - attack_sec <= time_sec:
+            active.append(upcoming)
+            upcoming = next(pending, None)
+        active = [event for event in active if event.end_sec + release_sec >= time_sec]
         values = evaluate_viseme_channels(
-            event_list,
-            frame / fps,
+            active,
+            time_sec,
             attack_ms=attack_ms,
             release_ms=release_ms,
             hold_ratio=hold_ratio,

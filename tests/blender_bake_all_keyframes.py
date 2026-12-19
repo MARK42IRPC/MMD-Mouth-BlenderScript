@@ -72,6 +72,7 @@ def main() -> None:
     first.start_frame = 1
     first.duration_sec = 1.5
     first.easing_mode = "LINEAR"
+    first.mouth_strength = 1.0
     add_event(first, "A", 0.1, 0.9)
 
     require("FINISHED" in bpy.ops.mmd_mouth.add_clip(), "second clip setup failed")
@@ -79,6 +80,7 @@ def main() -> None:
     second.start_frame = 50
     second.duration_sec = 1.2
     second.easing_mode = "LINEAR"
+    second.mouth_strength = 1.0
     add_event(second, "O", 0.1, 0.8)
     first.generation_mode = "DRIVER"
 

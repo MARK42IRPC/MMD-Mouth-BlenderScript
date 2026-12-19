@@ -103,8 +103,10 @@ _ZH_HANS = {
     "Use Matching Text": "使用匹配文案",
     "Reference Text (Optional)": "参考文案（可选）",
     "Generate / Regenerate Mouth": "生成/重新生成口型",
-    "Recognize audio when needed, then generate or update mouth animation": (
-        "根据需要识别音频，再生成或更新口型动画"
+    "Shift-click to use the current timeline only": "按住 Shift 点击，仅用当前时间线生成",
+    "Recognize audio when needed, then generate or update mouth animation. "
+    "Shift-click to use only the current timeline, skipping audio and recognition": (
+        "按需识别音频并生成口型。按住 Shift 点击，仅使用当前时间线，跳过音频处理和识别"
     ),
     "The selected track has no unmuted sound strips.": "所选轨道没有未静音的音频条。",
     "The selected speech recognizer does not support matching text.": (

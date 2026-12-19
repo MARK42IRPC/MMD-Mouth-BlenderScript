@@ -19,11 +19,53 @@ class TrackAudio:
     digest: str
 
 
-def track_strips(scene, channel):
+# Only the last static mix is retained. Never keep RNA references across edits.
+_last_mix = None
+
+
+def clear_mix_cache():
+    global _last_mix
+    _last_mix = None
+
+
+def _file_stamp(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _static_mix_key(scene, channel, directory, strips):
+    # Current property values cannot describe animated or processed audio.
+    if scene.animation_data is not None:
+        return None
+    sources = []
+    for strip in strips:
+        sound = strip.sound
+        if strip.modifiers or strip.retiming_keys or sound.packed_file:
+            return None
+        path = Path(bpy.path.abspath(sound.filepath, library=sound.library))
+        stamp = _file_stamp(path)
+        if stamp is None:
+            return None
+        sources.append((
+            sound.session_uid, path, stamp, sound.use_mono,
+            strip.frame_start, strip.frame_final_start, strip.frame_final_end,
+            strip.animation_offset_start, strip.animation_offset_end,
+            strip.sound_offset, strip.volume, strip.pan, getattr(strip, "pitch_correction", None),
+        ))
+    return (
+        scene.session_uid, channel, directory, scene.render.fps, scene.render.fps_base,
+        scene.use_audio, scene.audio_volume, tuple(sources),
+    )
+
+
+def iter_track_strips(scene, channel):
     editor = scene.sequence_editor
     if editor is None or editor.channels[channel].mute:
-        return ()
-    return tuple(
+        return
+    yield from (
         strip for strip in editor.strips
         if strip.channel == channel and strip.type == "SOUND" and strip.sound
         and not strip.mute and not strip.get(CLIP_ID_KEY)
@@ -31,7 +73,12 @@ def track_strips(scene, channel):
     )
 
 
+def track_strips(scene, channel):
+    return tuple(iter_track_strips(scene, channel))
+
+
 def mix_track(scene, channel, cache_directory):
+    global _last_mix
     strips = track_strips(scene, channel)
     if not strips:
         raise ValueError("The selected track has no unmuted sound strips.")
@@ -40,8 +87,15 @@ def mix_track(scene, channel, cache_directory):
     if start < 0:
         raise ValueError("Audio before frame 0 cannot be mixed. Move the track to frame 0 or later.")
     directory = Path(cache_directory) / "audio"
+    key = _static_mix_key(scene, channel, directory, strips)
+    if key is not None and _last_mix is not None:
+        previous_key, track, stamp = _last_mix
+        if key == previous_key and stamp == _file_stamp(track.path):
+            return track
+    clear_mix_cache()
     directory.mkdir(parents=True, exist_ok=True)
-    others = [s for s in scene.sequence_editor.strips if s not in strips and not s.mute]
+    selected = set(strips)
+    others = [s for s in scene.sequence_editor.strips if s not in selected and not s.mute]
     speakers = {obj.data for obj in scene.objects if obj.type == "SPEAKER" and not obj.data.muted}
     old_start, old_end = scene.frame_start, scene.frame_end
     old_preview = scene.use_preview_range
@@ -86,7 +140,11 @@ def mix_track(scene, channel, cache_directory):
         except (OSError, EOFError, wave.Error) as exc:
             raise ValueError("Blender did not export readable track audio.") from exc
         cached_path = directory / f"vse-{digest}.wav"
-        if not cached_path.is_file():
-            wav_path.replace(cached_path)
+        # A changed cache file is untrusted even when its name still matches.
+        wav_path.replace(cached_path)
     fps = scene.render.fps / scene.render.fps_base
-    return TrackAudio(cached_path, start, min(duration, (end - start) / fps), digest)
+    track = TrackAudio(cached_path, start, min(duration, (end - start) / fps), digest)
+    stamp = _file_stamp(cached_path)
+    if key is not None and stamp is not None:
+        _last_mix = key, track, stamp
+    return track

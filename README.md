@@ -27,22 +27,26 @@ MMD `A/I/U/E/O` mouth animation.
 
 ## Install And Use
 
-1. In Blender 5.2, install `dist-addon/MMDmouth-0.6.2.zip` as an add-on.
+1. In Blender 5.2, install `dist-addon/MMDmouth-0.6.3.zip` as an add-on.
 2. Open `3D View > Sidebar > MMD Mouth`.
 3. Select an ordinary mesh or an MMD model root and add a model entry. Use `Scan` to preview automatic matches. If vowels are missing, open `Map Vowels`, choose the target mesh, and search for a shape key for each vowel. Changing the mapping clears generated mouth animation for that model; regenerate it from the existing timeline.
 4. Add a mouth clip, choose a WAV file, language, start frame, and output mode.
-5. Click `Generate Mouth`.
+5. Click `Generate / Regenerate Mouth`. In file mode, `Recognize Only` imports a timeline without baking.
 6. Expand `Mouth Timeline` to adjust viseme, start, end, or weight values.
-7. Click `Regenerate` to bake the edited timeline without running recognition again.
+7. **Shift-click** `Generate / Regenerate Mouth` to bake the edited timeline without conversion, track mixdown, or recognition.
 8. Click `Bake All Keyframes` when all clips on the active model should be exposed as editable shape-key keyframes.
 
 The audio refresh button beside `Audio` can convert common Blender-supported
 formats such as MP3, OGG, FLAC, and non-PCM WAV files to a cached 16-bit PCM
 WAV. `Generate Mouth` performs the same conversion automatically when needed.
 
-`Generate Mouth` recognizes audio when the clip has no usable timeline or when
-its recognition inputs are stale. `Regenerate` always uses the current editable
-timeline, so manual timing corrections are preserved.
+A normal click recognizes audio when the timeline is missing or recognition
+inputs have changed. Recognition replaces the editable timeline. Transition,
+strength and output mode edits only affect the animation. In Sequencer mode,
+an unchanged static track can reuse the last mix. Animated scenes, modifiers,
+retiming and packed audio require a fresh mix. Use a normal click after
+changing tracks or editing the audio. Shift-click or F3 `Regenerate Mouth`
+uses the current timeline and its existing start frame.
 
 The selected Vosk model is verified and extracted on first use under Blender's
 user data directory (`mmd_mouth/models`). The add-on never writes model data to
